@@ -193,9 +193,11 @@ func MakeMemResolver(files map[string]string) Resolver {
 	}
 }
 
-// ResolvePathSpec normalizes a path specification.
+// ResolvePathSpec normalizes a path specification. A path that starts with a
+// slash, a backslash or a drive root is absolute and is not joined to base.
 func ResolvePathSpec(specPath string, base string) PathSpec {
-	abs := strings.HasPrefix(specPath, "/") || strings.HasPrefix(specPath, "\\")
+	abs := strings.HasPrefix(specPath, "/") || strings.HasPrefix(specPath, "\\") ||
+		isDriveAbsolute(specPath)
 
 	var full string
 	if abs {
@@ -217,6 +219,17 @@ func ResolvePathSpec(specPath string, base string) PathSpec {
 		Base: base,
 		Abs:  abs,
 	}
+}
+
+// isDriveAbsolute reports whether p starts at a drive root, `C:\` or `C:/`,
+// which makes it absolute on any platform. `C:x` is relative to the drive's
+// working folder. Mirrors the TypeScript isDriveAbsolute.
+func isDriveAbsolute(p string) bool {
+	if len(p) < 3 || p[1] != ':' || (p[2] != '/' && p[2] != '\\') {
+		return false
+	}
+	c := p[0]
+	return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
 }
 
 // PreloadFiles scans the folders named in opts and returns a flat map of full

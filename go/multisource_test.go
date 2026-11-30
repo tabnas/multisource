@@ -315,6 +315,20 @@ func TestResolvePathSpec(t *testing.T) {
 	ps = ResolvePathSpec("noext", "")
 	assert(t, "noext-full", ps.Full, "noext")
 	assert(t, "noext-kind", ps.Kind, "")
+
+	// A drive root is absolute on any platform; a drive letter alone is not.
+	ps = ResolvePathSpec(`C:\m\a.jsonic`, "base")
+	assert(t, "drive-full", ps.Full, `C:\m\a.jsonic`)
+	assert(t, "drive-kind", ps.Kind, "jsonic")
+	assert(t, "drive-abs", ps.Abs, true)
+
+	ps = ResolvePathSpec("d:/m/a.jsonic", "base")
+	assert(t, "drive-slash-full", ps.Full, "d:/m/a.jsonic")
+	assert(t, "drive-slash-abs", ps.Abs, true)
+
+	ps = ResolvePathSpec("C:m/a.jsonic", "base")
+	assert(t, "drive-relative-full", ps.Full, "base/C:m/a.jsonic")
+	assert(t, "drive-relative-abs", ps.Abs, false)
 }
 
 func TestBuildPotentials(t *testing.T) {

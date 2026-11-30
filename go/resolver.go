@@ -299,7 +299,12 @@ func (ioVFS) canon(p string) string       { return fsClean(p) }
 
 // fsClean normalizes a path into an io/fs.FS name: slash-separated, with "."
 // and ".." resolved and any leading slash removed. An empty result becomes ".".
+// A drive path is read with Windows rules on any platform, as the TypeScript
+// file resolver reads one in an injected fs, so its backslashes separate.
 func fsClean(p string) string {
+	if isDriveAbsolute(p) {
+		p = strings.ReplaceAll(p, `\`, "/")
+	}
 	p = path.Clean(filepath.ToSlash(p))
 	p = strings.TrimPrefix(p, "/")
 	if p == "" {

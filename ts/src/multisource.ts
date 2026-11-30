@@ -376,6 +376,12 @@ function extKind(full?: string): string {
   return (seg.match(/\.([^.]*)$/) || [NONE, NONE])[1]
 }
 
+// Whether a path starts at a drive root, `C:\` or `C:/`, which makes it
+// absolute on any platform. `C:x` is relative to the drive's working folder.
+function isDriveAbsolute(path?: string): boolean {
+  return null != path && /^[A-Za-z]:[\\/]/.test(path)
+}
+
 function resolvePathSpec(
   popts: MultiSourceOptions,
   ctx: Context,
@@ -396,7 +402,8 @@ function resolvePathSpec(
         ? '' + spec.path
         : undefined
 
-  let abs = !!(path?.startsWith('/') || path?.startsWith('\\'))
+  let abs = !!(path?.startsWith('/') || path?.startsWith('\\') ||
+    isDriveAbsolute(path))
   let full = abs
     ? path
     : null != path && '' != path
@@ -498,6 +505,7 @@ export {
   MultiSource,
   resolvePathSpec,
   extKind,
+  isDriveAbsolute,
   preloadFiles,
   NONE,
   TOP,
