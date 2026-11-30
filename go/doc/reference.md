@@ -142,7 +142,11 @@ func MakeFileResolver(opts ...FileResolverOptions) Resolver
 ```
 
 Loads sources from the filesystem (OS by default; `MultiSourceOptions.FS` or
-`ctx.Meta["fs"]` when injected). The `Preload` map (typically built by
+`ctx.Meta["fs"]` when injected). It reads the OS filesystem with the
+platform's own path rules, and an injected `fs.FS` by relative,
+slash-separated names. A path in an injected `fs.FS` that starts at a drive
+root, `C:\` or `C:/`, keeps Windows rules on every platform, so its
+backslashes separate folders too. The `Preload` map (typically built by
 `PreloadFiles`) is consulted before any file I/O.
 
 ### `MakePkgResolver`
@@ -223,7 +227,9 @@ func ResolvePathSpec(specPath string, base string) PathSpec
 ```
 
 Normalises a reference string into a `PathSpec`: detects absolute paths
-(leading `/` or `\`), joins `base`, and extracts `Kind` from the extension.
+(leading `/` or `\`), joins `base`, and extracts `Kind` from the extension. A
+drive root such as `C:\` or `C:/` also counts as absolute, on every platform,
+and `base` never prefixes an absolute path.
 
 ## Types
 

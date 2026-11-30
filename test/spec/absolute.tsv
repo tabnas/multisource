@@ -1,0 +1,10 @@
+input	expected	opts
+# A reference that starts at a root is used as written, not joined to the
+# folder of the source that holds it: a slash, a backslash, or a drive
+# root on any platform. A drive letter with no separator after it names
+# the drive's working folder, so that reference is joined like any other.
+x:@"b/a.jsonic"	{"x":{"q":{"z":9}}}	{"mem":{"b/a.jsonic":"q:@\"/m/c.jsonic\"","/m/c.jsonic":"z:9"}}
+x:@"b/a.jsonic"	{"x":{"q":{"z":9}}}	{"mem":{"b/a.jsonic":"q:@\"\\\\m\\\\c.jsonic\"","\\m\\c.jsonic":"z:9"}}
+x:@"b/a.jsonic"	{"x":{"q":{"z":9}}}	{"mem":{"b/a.jsonic":"q:@\"C:/m/c.jsonic\"","C:/m/c.jsonic":"z:9"}}
+x:@"b/a.jsonic"	{"x":{"q":{"z":9}}}	{"mem":{"b/a.jsonic":"q:@\"c:\\\\m\\\\c.jsonic\"","c:\\m\\c.jsonic":"z:9"}}
+x:@"b/a.jsonic"	{"x":{"q":{"z":9}}}	{"mem":{"b/a.jsonic":"q:@\"C:m/c.jsonic\"","b/C:m/c.jsonic":"z:9"}}

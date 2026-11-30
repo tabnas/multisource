@@ -230,6 +230,16 @@ and here rather than silently diverging.
   `pkg` resolvers read it (falling back to `node:fs`), which is how the
   `memfs`-based tests and the in-process preload work. Don't hardcode
   `node:fs` in a resolver path that a test might virtualise.
+- **Path rules follow the filesystem, not the injection.** The `file`
+  resolver reads the real filesystem with native rules whether it arrives
+  as `node:fs`, as a copy, or not at all, and any other `ctx.meta.fs` with
+  POSIX rules, except a path that starts at a drive root (`isDriveAbsolute`),
+  which keeps win32 rules. "Real" is decided by comparing `readFileSync`
+  and `statSync` with `node:fs`'s own (`readsDisk` in
+  `ts/src/resolver/file.ts`), never by whether an fs was injected: a host
+  such as `@voxgig/model` hands on a copy of `node:fs`, and POSIX rules
+  strip a native Windows path of its directory. Go's injected `fs.FS` is
+  always virtual, so Go reads only a drive path differently (`fsClean`).
 - **`preload`** scans folders into an in-memory map up front so the
   `file` resolver can serve from memory; preloaded content is checked
   before disk. Note the plugin does **not** consume

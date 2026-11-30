@@ -573,12 +573,13 @@ pub fn ext_kind(full: Option<&str>) -> String {
 /// Normalize a reference into a [`PathSpec`] against `base`.
 ///
 /// The counterpart of the TypeScript `resolvePathSpec` and Go's
-/// `ResolvePathSpec`. An absolute reference ignores the base.
+/// `ResolvePathSpec`. An absolute reference ignores the base: one that
+/// starts with a slash, a backslash or a drive root.
 pub fn resolve_path_spec(reference: Option<&str>, base: &str) -> PathSpec {
     let path = reference.map(str::to_string);
     let abs = path
         .as_deref()
-        .map(|path| path.starts_with('/') || path.starts_with('\\'))
+        .map(|path| path.starts_with('/') || path.starts_with('\\') || is_drive_absolute(path))
         .unwrap_or(false);
     let full = match path.as_deref() {
         Some(path) if abs => Some(path.to_string()),
@@ -596,6 +597,13 @@ pub fn resolve_path_spec(reference: Option<&str>, base: &str) -> PathSpec {
         base: base.to_string(),
         abs,
     }
+}
+
+/// Whether `path` starts at a drive root, `C:\` or `C:/`, which makes it
+/// absolute on any platform. `C:x` is relative to the drive's working
+/// folder. The counterpart of the TypeScript `isDriveAbsolute`.
+fn is_drive_absolute(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
 }
 
 /// Every path a reference could name: the path itself, then the implicit

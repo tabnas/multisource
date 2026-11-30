@@ -2,6 +2,10 @@
 
 import { test, describe } from 'node:test'
 import assert from 'node:assert'
+import NodeFs from 'node:fs'
+import NodeModule from 'node:module'
+import NodeOs from 'node:os'
+import NodePath from 'node:path'
 
 import { memfs } from 'memfs'
 
@@ -873,6 +877,100 @@ describe('multisource', () => {
   })
 
 
+  // The real filesystem keeps native path rules when it is injected, as
+  // itself or as a copy, which is how a host hands it on. Paths are built
+  // with node:path, so on Windows they are drive paths with backslashes.
+  test('file-real-fs-injected', () => {
+    const root = NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), 'ms-real-fs-'))
+    try {
+      const model = NodePath.join(root, '.sdk', 'model')
+      NodeFs.mkdirSync(NodePath.join(model, 'api'), { recursive: true })
+      const sdk = NodePath.join(model, 'sdk.jsonic')
+      NodeFs.writeFileSync(sdk, '@"./api/info.jsonic" name:demo')
+      NodeFs.writeFileSync(NodePath.join(model, 'api', 'info.jsonic'),
+        'title:Demo')
+
+      const j = new Tabnas().use(jsonic)
+        .use(MultiSource, { resolver: makeFileResolver() })
+      const src = NodeFs.readFileSync(sdk, 'utf8')
+
+      for (const fs of [undefined, NodeFs, { ...NodeFs }]) {
+        assert.deepEqual(j.parse(src, { fs, multisource: { path: sdk } }),
+          { title: 'Demo', name: 'demo' })
+      }
+    }
+    finally {
+      NodeFs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+
+  // The same, as Windows reads it: the resolver is loaded with path.win32 as
+  // node:path and a disk keyed by win32 paths as node:fs.
+  test('file-real-fs-injected-win32', () => {
+    const sdk = 'C:\\proj\\.sdk\\model\\sdk.jsonic'
+    const info = 'C:\\proj\\.sdk\\model\\api\\info.jsonic'
+    const disk = win32Disk({ [sdk]: '@"./api/info.jsonic"', [info]: 'title:Demo' })
+    const resolver = win32FileResolver(disk)()
+
+    for (const fs of [disk, { ...disk }]) {
+      const res = resolver('./api/info.jsonic' as any, { path: sdk } as any,
+        null as any, { meta: { fs, multisource: { path: sdk } } } as any, null as any)
+      assert.ok(res.found, 'searched: ' + res.search?.join(', '))
+      assert.equal(res.full, info)
+    }
+  })
+
+
+  // A virtual fs keeps POSIX rules on Windows, where win32 rules would read
+  // `//./main.jsonic` as a device path.
+  test('file-virtual-fs-posix-on-win32', () => {
+    const resolver = win32FileResolver(win32Disk({}))()
+    const files: Record<string, string> = { '/main.jsonic': 'x:1' }
+    const fs = {
+      statSync: (p: string) => ({ isFile: () => null != files[p] }),
+      readFileSync: (p: string) => {
+        if (null != files[p]) return files[p]
+        throw Object.assign(new Error('ENOENT: ' + p), { code: 'ENOENT' })
+      },
+    }
+
+    const res = resolver('./main.jsonic' as any, { path: '/' } as any,
+      null as any, { meta: { fs, multisource: { path: '/' } } } as any, null as any)
+    assert.ok(res.found, 'searched: ' + res.search?.join(', '))
+    assert.equal(res.full, '/main.jsonic')
+  })
+
+
+  // A drive path in a virtual fs is read with win32 rules on any platform,
+  // as the base of a relative reference and as an absolute reference.
+  test('file-virtual-fs-drive', () => {
+    const files: Record<string, string> = {
+      'C:\\proj\\model\\sdk.jsonic': 'a:@"./api/info.jsonic"',
+      'C:\\proj\\model\\api\\info.jsonic': 'title:Demo',
+      'D:\\shared\\base.jsonic': 'b:2',
+      '/posix/main.jsonic': 'c:@"D:\\\\shared\\\\base.jsonic"',
+    }
+    const fs = {
+      statSync: (p: string) => ({ isFile: () => null != files[p] }),
+      readFileSync: (p: string) => {
+        if (null != files[p]) return files[p]
+        throw Object.assign(new Error('ENOENT: ' + p), { code: 'ENOENT' })
+      },
+    }
+    const j = new Tabnas().use(jsonic)
+      .use(MultiSource, { resolver: makeFileResolver() })
+
+    assert.deepEqual(
+      j.parse('@"sdk.jsonic"', { fs, multisource: { path: 'C:\\proj\\model' } }),
+      { a: { title: 'Demo' } })
+
+    assert.deepEqual(
+      j.parse('@"main.jsonic"', { fs, multisource: { path: '/posix' } }),
+      { c: { b: 2 } })
+  })
+
+
   test('pkg-relative-ref', () => {
     const Path = require('node:path')
     const j1 = new Tabnas().use(jsonic).use(MultiSource, {
@@ -959,3 +1057,49 @@ describe('multisource', () => {
   })
 
 })
+
+
+// A disk keyed by win32 paths, shaped like the parts of node:fs the file
+// resolver reads.
+function win32Disk(files: Record<string, string>) {
+  const W = NodePath.win32
+  return {
+    statSync: (p: string) => {
+      const k = W.resolve(p)
+      if (null != files[k]) return { isFile: () => true }
+      if (Object.keys(files).some((f) => f.startsWith(k + '\\'))) {
+        return { isFile: () => false }
+      }
+      throw Object.assign(new Error('ENOENT: ' + p), { code: 'ENOENT' })
+    },
+    readFileSync: (p: string) => {
+      const k = W.resolve(p)
+      if (null != files[k]) return files[k]
+      throw Object.assign(new Error('ENOENT: ' + p), { code: 'ENOENT' })
+    },
+  }
+}
+
+// The file resolver as Windows loads it, with `disk` as its node:fs.
+function win32FileResolver(disk: any): typeof makeFileResolver {
+  const file = require.resolve('../dist/resolver/file')
+  const M: any = NodeModule
+  const load = M._load
+  M._load = function (req: string, parent: any, ...rest: any[]) {
+    if (file === parent?.filename) {
+      if ('node:path' === req || 'path' === req) return NodePath.win32
+      if ('node:fs' === req || 'fs' === req) return disk
+    }
+    return load.call(this, req, parent, ...rest)
+  }
+  const cached = require.cache[file]
+  delete require.cache[file]
+  try {
+    return require(file).makeFileResolver
+  }
+  finally {
+    M._load = load
+    if (cached) require.cache[file] = cached
+    else delete require.cache[file]
+  }
+}

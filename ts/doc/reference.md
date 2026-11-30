@@ -18,7 +18,7 @@ these examples install `@tabnas/jsonic`, which multisource does not depend on.
 
 | Specifier | Exports |
 | --- | --- |
-| `@tabnas/multisource` | `MultiSource`, `resolvePathSpec`, `extKind`, `preloadFiles`, `NONE`, `TOP`, `meta`, and all types |
+| `@tabnas/multisource` | `MultiSource`, `resolvePathSpec`, `extKind`, `isDriveAbsolute`, `preloadFiles`, `NONE`, `TOP`, `meta`, and all types |
 | `@tabnas/multisource/resolver/mem` | `makeMemResolver`, `buildPotentials` |
 | `@tabnas/multisource/resolver/file` | `makeFileResolver` |
 | `@tabnas/multisource/resolver/pkg` | `makePkgResolver` |
@@ -118,7 +118,11 @@ function makeFileResolver(
 ```
 
 Reads from `node:fs`, or from `ctx.meta.fs` when a virtual filesystem is
-passed in the parse meta. Argument forms:
+passed in the parse meta. The resolver reads the real filesystem with the
+platform's own path rules, whether it arrives as `node:fs` itself, as a copy
+of it, or not at all. It reads any other filesystem with the rules of
+`path.posix`, except for a path that starts at a drive root, `C:\` or `C:/`,
+which keeps the rules of `path.win32` on every platform. Argument forms:
 
 - omitted. Read straight from the resolved path.
 - a `PathFinder` function. Rewrite the spec to a path before resolving.
@@ -214,8 +218,10 @@ function resolvePathSpec(
 
 Normalises a reference (a string, or an object with a `path` key) into a
 `PathSpec`: detects absolute paths, joins the base, and extracts the `kind`
-from the extension. Used internally by every resolver; exported so custom
-resolvers can reuse it.
+from the extension. A path counts as absolute when it starts with `/` or
+`\`, or at a drive root as `isDriveAbsolute` decides, and the base never
+prefixes an absolute path. Used internally by every resolver; exported so
+custom resolvers can reuse it.
 
 ### `extKind`
 
@@ -228,6 +234,17 @@ dot, or `NONE` when that segment has no dot. Segment-scoped, so a dot in a
 parent folder (`/my.app/conf`) does not invent a kind and block the
 implicit-extension search. Used by `resolvePathSpec` and by every bundled
 resolver; exported so custom resolvers classify paths identically.
+
+### `isDriveAbsolute`
+
+```ts
+function isDriveAbsolute(path?: string): boolean
+```
+
+Whether a path starts at a drive root, `C:\` or `C:/`, which makes it absolute
+on every platform. `C:x` names a file relative to the working folder of drive
+C, so it stays relative. `resolvePathSpec` and the file resolver both use it,
+and a custom resolver can use it to read a drive the same way.
 
 ### `preloadFiles`
 

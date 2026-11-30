@@ -2,7 +2,7 @@
 
 import * as SystemFs from 'node:fs'
 import * as Path from 'node:path'
-import { type FST, MultiSourceOptions, Resolver, Resolution, resolvePathSpec, extKind, NONE } from '../multisource'
+import { type FST, MultiSourceOptions, Resolver, Resolution, resolvePathSpec, extKind, isDriveAbsolute, NONE } from '../multisource'
 import { Rule, Context } from '@tabnas/parser'
 import { buildPotentials } from './mem'
 
@@ -37,24 +37,15 @@ export function makeFileResolver(
   ): Resolution {
     const fs = ctx.meta?.fs || SystemFs
     const foundSpec = pathfinder ? pathfinder(spec) : spec
+    const disk = readsDisk(fs)
 
-    // An injected fs (ctx.meta.fs, e.g. memfs) is keyed by POSIX absolute
-    // paths. Use POSIX path semantics for it so Windows' win32 rules don't
-    // mangle paths (e.g. turning `//./main.jsonic` into the device path
-    // `\\.\main.jsonic`). The real filesystem keeps native semantics.
-    //
-    // NOTE: decide from whether an fs was explicitly injected, not from
-    // object identity of the fs. resolvePathSpec lives in another module with
-    // its own `import * as Fs` binding, so the fs it forwards to resolvefolder
-    // is never `=== SystemFs` even on the real filesystem.
-    const P = null != ctx.meta?.fs ? Path.posix : Path
-
-    const ps = resolvePathSpec(popts, ctx, foundSpec, makeResolveFolder(P))
+    const ps = resolvePathSpec(popts, ctx, foundSpec, makeResolveFolder(disk))
     let src = undefined
 
     let search: string[] = []
 
     if (null != ps.full) {
+      const P = pathRules(ps.full, disk)
       ps.full = P.resolve(ps.full)
 
       search.push(ps.full)
@@ -107,9 +98,22 @@ export function makeFileResolver(
   }
 }
 
-// Build a resolvefolder bound to a path module (POSIX for an injected fs,
-// native for the real filesystem). See note in FileResolver.
-function makeResolveFolder(P: typeof Path) {
+// The real filesystem is read with native path rules, whether it arrives as
+// node:fs itself, a copy of it or nothing at all. Any other fs is keyed by
+// POSIX paths, where win32 rules would read `//./main.jsonic` as a device
+// path, but a POSIX reading cannot see a drive, so a drive path keeps win32.
+function pathRules(path: string, disk: boolean): typeof Path {
+  return disk ? Path : isDriveAbsolute(path) ? Path.win32 : Path.posix
+}
+
+// Compared by method, not by object: a copy or a namespace import of node:fs
+// is a different object with the same methods.
+function readsDisk(fs: FST): boolean {
+  return SystemFs.readFileSync === fs.readFileSync &&
+    SystemFs.statSync === fs.statSync
+}
+
+function makeResolveFolder(disk: boolean) {
   return function resolvefolder(path: string, fs: FST) {
     if ('string' !== typeof path) {
       return path
@@ -119,7 +123,7 @@ function makeResolveFolder(P: typeof Path) {
     let pathstats = fs.statSync(path)
 
     if (pathstats.isFile()) {
-      let pathdesc = P.parse(path)
+      let pathdesc = pathRules(path, disk).parse(path)
       folder = pathdesc.dir
     }
 

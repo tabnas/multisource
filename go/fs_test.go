@@ -89,6 +89,40 @@ func TestFileResolverFSDottedFolder(t *testing.T) {
 	}
 }
 
+// TestFileResolverFSDrive checks that a drive path in an injected filesystem
+// is read with Windows rules on any platform: as the base of a relative
+// reference, where its backslashes separate, and as an absolute reference,
+// which is not joined to the folder of the source that holds it. Mirrors the
+// TypeScript `file-virtual-fs-drive` test. The OS filesystem cannot be
+// injected here, since an io/fs.FS name is relative and slash-separated; its
+// native paths are covered by TestNestedRelativeLoadOSFiles.
+func TestFileResolverFSDrive(t *testing.T) {
+	fsys := mapFS(map[string]string{
+		"C:/proj/model/sdk.jsonic":      `{a:@"./api/info.jsonic"}`,
+		"C:/proj/model/api/info.jsonic": `{title:"Demo"}`,
+		"D:/shared/base.jsonic":         `{b:2}`,
+		"posix/main.jsonic":             `{c:@"D:\\shared\\base.jsonic"}`,
+	})
+
+	cases := []struct {
+		base, src string
+		want      any
+	}{
+		{`C:\proj\model`, `@"sdk.jsonic"`,
+			map[string]any{"a": map[string]any{"title": "Demo"}}},
+		{"/posix", `@"main.jsonic"`,
+			map[string]any{"c": map[string]any{"b": float64(2)}}},
+	}
+	for _, c := range cases {
+		j := makeJsonic(MultiSourceOptions{Resolver: MakeFileResolver(), FS: fsys, Path: c.base})
+		r, err := j.Parse(c.src)
+		if err != nil {
+			t.Fatalf("%s from %s: %v", c.src, c.base, err)
+		}
+		assert(t, c.base, r, c.want)
+	}
+}
+
 // TestFileResolverFSViaMeta checks the per-parse filesystem override passed as
 // ctx.Meta["fs"], mirroring the TypeScript j('...', { fs }). The fs must also
 // propagate to nested loads (threaded through the copied parse meta).

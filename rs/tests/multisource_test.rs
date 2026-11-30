@@ -642,6 +642,37 @@ fn a_dotted_folder_does_not_invent_a_kind() {
     }
 }
 
+/// A drive path in an injected filesystem is read with Windows rules on
+/// any platform: as the base of a relative reference, and as an absolute
+/// reference, which is not joined to the folder of the source that holds
+/// it. Ports the TS `file-virtual-fs-drive` and Go's
+/// `TestFileResolverFSDrive`.
+#[test]
+fn a_drive_path_reads_with_windows_rules() {
+    let disk = MapFs::from([
+        ("C:/proj/model/sdk.jsonic", r#"{a:@"./api/info.jsonic"}"#),
+        ("C:/proj/model/api/info.jsonic", r#"{title:"Demo"}"#),
+        ("D:/shared/base.jsonic", "{b:2}"),
+        ("posix/main.jsonic", r#"{c:@"D:\\shared\\base.jsonic"}"#),
+    ]);
+    let cases = [
+        (
+            r"C:\proj\model",
+            r#"@"sdk.jsonic""#,
+            j!({"a":{"title":"Demo"}}),
+        ),
+        ("/posix", r#"@"main.jsonic""#, j!({"c":{"b":2}})),
+    ];
+    for (base, src, want) in cases {
+        let parser = make_with(
+            MultiSourceOptions::new(FileResolver::new())
+                .with_fs(disk.clone())
+                .with_path(base),
+        );
+        assert_eq!(parse_json(&parser, src), want, "{src} from {base}");
+    }
+}
+
 #[test]
 fn the_file_resolver_takes_a_pathfinder() {
     let disk = MapFs::from([("sub/a.jsonic", "{a:1}")]);
@@ -1102,6 +1133,20 @@ fn resolve_path_spec_normalises_a_reference() {
 
     let spec = resolve_path_spec(None, "base");
     assert_eq!(spec.full, None);
+
+    // A drive root is absolute on any platform; a drive letter alone is not.
+    let spec = resolve_path_spec(Some(r"C:\m\a.jsonic"), "base");
+    assert_eq!(spec.full.as_deref(), Some(r"C:\m\a.jsonic"));
+    assert_eq!(spec.kind, "jsonic");
+    assert!(spec.abs);
+
+    let spec = resolve_path_spec(Some("d:/m/a.jsonic"), "base");
+    assert_eq!(spec.full.as_deref(), Some("d:/m/a.jsonic"));
+    assert!(spec.abs);
+
+    let spec = resolve_path_spec(Some("C:m/a.jsonic"), "base");
+    assert_eq!(spec.full.as_deref(), Some("base/C:m/a.jsonic"));
+    assert!(!spec.abs);
 }
 
 #[test]
