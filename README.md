@@ -4,6 +4,7 @@
 [![npm](https://tabnas.github.io/status/badges/multisource-npm.svg)](https://www.npmjs.com/package/@tabnas/multisource)
 [![CI](https://github.com/tabnas/multisource/actions/workflows/ci.yml/badge.svg)](https://github.com/tabnas/multisource/actions/workflows/ci.yml)
 [![go](https://tabnas.github.io/status/badges/multisource-go.svg)](https://pkg.go.dev/github.com/tabnas/multisource/go)
+[![crates.io](https://tabnas.github.io/status/badges/multisource-crate.svg)](https://crates.io/crates/tabnas-multisource)
 [![tabnas standard](https://tabnas.github.io/status/badges/multisource-standard.svg)](https://tabnas.github.io/status/)
 <!-- /tabnas-badges -->
 
