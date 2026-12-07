@@ -69,7 +69,9 @@ options, or as one typed `*MultiSourceOptions` under the `"_opts"` key.
 | `processor` | `map[string]Processor` | Adds or replaces entries in the default processor map. |
 | `implictExt`, `implicitExt` | `[]string` or `[]any` | Replaces `ImplicitExt`, adding a missing leading `.`. |
 | `fs` | `fs.FS` | Sets `FS`. |
-| `_opts` | `*MultiSourceOptions` | All options as a struct. Its unset `MarkChar`, `Processor`, `ImplicitExt`, and `Resolver` fields take the defaults, and its `Processor` map replaces the default map. When `_opts` is present the plugin ignores the plain keys. |
+| `maxDepth` | `int` or `float64` | Sets `MaxDepth`. |
+| `maxIncludes` | `int` or `float64` | Sets `MaxIncludes`. |
+| `_opts` | `*MultiSourceOptions` | All options as a struct. Its unset `MarkChar`, `Processor`, `ImplicitExt`, `Resolver`, `MaxDepth`, and `MaxIncludes` fields take the defaults, and its `Processor` map replaces the default map. When `_opts` is present the plugin ignores the plain keys. |
 
 Fields not set by any key take the defaults in the table below.
 
@@ -84,6 +86,8 @@ type MultiSourceOptions struct {
     ImplicitExt []string
     Preload     *PreloadOptions
     FS          fs.FS
+    MaxDepth    int
+    MaxIncludes int
 }
 ```
 
@@ -96,6 +100,8 @@ type MultiSourceOptions struct {
 | `ImplicitExt` | `[]string` | `[".jsonic", ".jsc", ".json"]` | Extensions tried when a reference has none. Normalised to begin with `.`. |
 | `Preload` | `*PreloadOptions` | `nil` | Folder-scanning preload configuration. As in TS, not consumed by the plugin directly; pass it to `PreloadFiles` and feed the result to `FileResolverOptions.Preload`. |
 | `FS` | `fs.FS` | `nil` (OS) | Filesystem for the file/pkg resolvers. A per-parse override may be passed as `ctx.Meta["fs"]`. |
+| `MaxDepth` | `int` | `DefaultMaxDepth` (64) | How deep a chain of sources may nest. Loading one deeper fails with `multisource_depth`. Zero or less means the default. |
+| `MaxIncludes` | `int` | `DefaultMaxIncludes` (10000) | How many sources one top-level parse may load, counting every reference, nested ones included. Loading one more fails with `multisource_includes`. Zero or less means the default. |
 
 ### Default processors
 
@@ -136,6 +142,7 @@ extensions and `index` files when the reference has no extension (via
 type FileResolverOptions struct {
     PathFinder func(spec string) string // transform the raw reference path
     Preload    map[string]string        // full path -> content, checked before disk
+    Root       string                   // refuse any path outside this directory
 }
 
 func MakeFileResolver(opts ...FileResolverOptions) Resolver
@@ -149,11 +156,23 @@ root, `C:\` or `C:/`, keeps Windows rules on every platform, so its
 backslashes separate folders too. The `Preload` map (typically built by
 `PreloadFiles`) is consulted before any file I/O.
 
+`Root` confines every candidate path to one directory. On the OS filesystem
+the resolver follows symbolic links in both the candidate and the root, then
+compares them by whole path segment, so neither `../` nor a sibling directory
+whose name starts with the root's name reaches outside it, and a link inside
+the root passes only if its target does. The resolver refuses a link that
+leads nowhere. An injected `fs.FS` has no links, so there the comparison uses
+the cleaned name, and a root of `"."` is the whole filesystem. A path outside
+the root reads as not found whether or not it exists. The same rule applies
+to a preloaded path. Without a root the resolver reads wherever a
+reference points.
+
 ### `MakePkgResolver`
 
 ```go
 type PkgResolverOptions struct {
     Paths []string // directories whose node_modules are searched (walked upwards)
+    Root  string   // refuse any path outside this directory
 }
 
 func MakePkgResolver(opts ...PkgResolverOptions) Resolver
@@ -161,7 +180,8 @@ func MakePkgResolver(opts ...PkgResolverOptions) Resolver
 
 Resolves references inside `node_modules` folders, honouring a package's
 `package.json` `"main"` and implicit extensions/index files. Implements the
-portable subset of Node resolution (no conditional `exports`).
+portable subset of Node resolution (no conditional `exports`). `Root` confines
+every path it reads, by the same rule as `FileResolverOptions.Root`.
 
 ## Preload
 
@@ -211,8 +231,9 @@ func JsonicProcessor(res *Resolution, opts *MultiSourceOptions, ctx *tabnas.Cont
 There is no `json` processor. Register your own for the `json` kind through
 the `processor` option.
 
-There is no `js` processor: Go cannot execute a JavaScript module, so `.js`
-sources are unsupported (see the
+There is no `js` processor, so a `.js` source is its raw text, as it is by
+default in TypeScript. TypeScript's opt-in processor executes the module, and
+Go has no JavaScript runtime to do that in (see the
 [differences section](concepts.md#differences-from-the-typescript-implementation)).
 
 `getProcessor` selects `Processor[kind]`, falling back to `Processor[NONE]`,
@@ -312,7 +333,14 @@ Placement determines splicing:
   `multisource_cycle` ("source includes itself: {path}"), naming the loop.
   Including one source from two different branches (a diamond) is reuse, not a
   cycle, and is allowed.
+- A source that would nest more than `MaxDepth` deep fails the parse with
+  `multisource_depth` ("source nesting is too deep: {path}").
+- A source that would take one top-level parse past `MaxIncludes` loads fails
+  the parse with `multisource_includes` ("too many sources loaded: {path}").
+  Every reference counts, so two references to one source count as two
+  loads. A nested failure names the source at fault, not the reference that
+  led to it.
 - Numbers parse to `float64` (the jsonic engine default), as in all jsonic Go
   output.
-- The plugin adds the mark character to the ender chars of the host parser,
-  so built-in matchers stop at it.
+- The mark character opens the directive as a fixed token, which already ends
+  text, so the plugin sets no ender of its own, as in TypeScript.

@@ -44,8 +44,10 @@ func TestSpec(t *testing.T) {
 
 			// The opts column carries the in-memory source set the case
 			// resolves against (`mem`), plus optional engine options
-			// (`options`). A real filesystem cannot live in a fixture, so
-			// the file/pkg resolvers stay covered by the in-language tests.
+			// (`options`) and plugin options (`multisource`, e.g.
+			// `maxDepth`, `maxIncludes`). A real filesystem cannot live in
+			// a fixture, so the file/pkg resolvers stay covered by the
+			// in-language tests.
 			mem := map[string]string{}
 			if raw, ok := opts["mem"].(map[string]any); ok {
 				for k, v := range raw {
@@ -58,11 +60,17 @@ func TestSpec(t *testing.T) {
 			// The plugin has no built-in json processor; the fixtures
 			// expect .json sources parsed as JSON, so register one, as a
 			// user would.
+			pluginOpts := map[string]any{}
+			if raw, ok := opts["multisource"].(map[string]any); ok {
+				for k, v := range raw {
+					pluginOpts[k] = v
+				}
+			}
+			pluginOpts["resolver"] = MakeMemResolver(mem)
+			pluginOpts["processor"] = map[string]Processor{"json": jsonProcessor}
+
 			j := jsonic.Make()
-			if err := j.Use(MultiSource, map[string]any{
-				"resolver":  MakeMemResolver(mem),
-				"processor": map[string]Processor{"json": jsonProcessor},
-			}); err != nil {
+			if err := j.Use(MultiSource, pluginOpts); err != nil {
 				return nil, err
 			}
 			if engineOpts, ok := opts["options"].(map[string]any); ok {

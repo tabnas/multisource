@@ -134,15 +134,41 @@ pub fn parser_for(options: &Json) -> Result<Tabnas, Failure> {
     // written when it did: `kinds.tsv` reads `d.json` as an object and
     // `errors.tsv` fails on malformed JSON. Registering one for every
     // row keeps the result those rows pin, and changes no other row.
-    let mut parser = make_with(with_json(MultiSourceOptions::new(MapResolver::from_map(
-        sources,
-    ))));
+    let mut plugin_options = with_json(MultiSourceOptions::new(MapResolver::from_map(sources)));
+    if let Some(entries) = options.get("multisource") {
+        plugin_options = apply_plugin_options(plugin_options, entries)?;
+    }
+    let mut parser = make_with(plugin_options);
 
     if let Some(engine) = options.get("options") {
         apply_spec_options(&mut parser, engine)?;
     }
 
     Ok(parser)
+}
+
+/// Apply the plugin options a fixture may carry, under their TypeScript
+/// names. Kept explicit like the engine options below.
+fn apply_plugin_options(
+    mut plugin_options: MultiSourceOptions,
+    entries: &Json,
+) -> Result<MultiSourceOptions, Failure> {
+    let Some(entries) = entries.as_object() else {
+        return Err(Failure::message(format!("multisource options: {entries}")));
+    };
+    for (name, value) in entries {
+        let count = value.as_u64().map(|count| count as usize);
+        plugin_options = match (name.as_str(), count) {
+            ("maxDepth", Some(count)) => plugin_options.with_max_depth(count),
+            ("maxIncludes", Some(count)) => plugin_options.with_max_includes(count),
+            _ => {
+                return Err(Failure::message(format!(
+                    "multisource option not supported by the runner: {name}: {value}"
+                )))
+            }
+        };
+    }
+    Ok(plugin_options)
 }
 
 /// Apply the small set of engine options a fixture may carry. Kept

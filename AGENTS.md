@@ -85,13 +85,13 @@ TypeScript (canonical), a Go port and a Rust port.
 | Path | What it is |
 |---|---|
 | [`ts/`](ts/) | **Canonical** TypeScript implementation — the `@tabnas/multisource` package. Plugin in `src/multisource.ts`. |
-| [`ts/src/resolver/`](ts/src/resolver/) | The three resolvers — `mem.ts` (in-memory `path → content` map), `file.ts` (disk + `node_modules` lookup, honours `ctx.meta.fs`), `pkg.ts` (`require.resolve`-based package lookup). Each exported as an `@tabnas/multisource/resolver/<name>` subpath. |
-| [`ts/src/processor/`](ts/src/processor/) | The pluggable processors — `jsonic.ts` (`makeJsonicProcessor`, re-parse with the live engine; the `jsonic`/`jsc` kinds) and `js.ts` (`makeJavaScriptProcessor`, `require` the module; the `js` kind). The default (raw string) processor is defined inline in `multisource.ts`; there is no built-in `json` processor (an application registers one; the tests use `ts/test/json-processor.ts`). Both files exported as `@tabnas/multisource/processor/<name>` subpaths. |
+| [`ts/src/resolver/`](ts/src/resolver/) | The three resolvers — `mem.ts` (in-memory `path → content` map), `file.ts` (disk + `node_modules` lookup, honours `ctx.meta.fs`), `pkg.ts` (`require.resolve`-based package lookup). Each exported as an `@tabnas/multisource/resolver/<name>` subpath. `root.ts` is the `root` confinement the file and pkg resolvers share. |
+| [`ts/src/processor/`](ts/src/processor/) | The pluggable processors — `jsonic.ts` (`makeJsonicProcessor`, re-parse with the live engine; the `jsonic`/`jsc` kinds) and `js.ts` (`makeJavaScriptProcessor`, `require` the module; opt-in, registered by an application for the `js` kind, never a default). The default (raw string) processor is defined inline in `multisource.ts`; there is no built-in `json` processor (an application registers one; the tests use `ts/test/json-processor.ts`). Both files exported as `@tabnas/multisource/processor/<name>` subpaths. |
 | [`go/`](go/) | Go port — `github.com/tabnas/multisource/go`. Plugin in `plugin.go`, options/processors in `multisource.go`, the three resolvers in `resolver.go`. |
 | [`rs/`](rs/) | Rust port — the `tabnas-multisource` crate (library `tabnas_multisource`). Plugin, options and the directive action in `src/lib.rs`, the three resolvers in `src/resolver.rs`, the processors in `src/processor.rs`, the folder scan in `src/preload.rs`, and the filesystem seam in `src/vfs.rs`. Depends on sibling `tabnas/parser` and `tabnas/directive` and, for tests only, `tabnas/jsonic` (the host grammar, which brings `tabnas/json`), `tabnas/support`, `tabnas/path` and `tabnas/debug` checkouts through Cargo `path` dependencies. [`rs/AGENTS.md`](rs/AGENTS.md) has the crate-specific hazards. |
 | [`test/spec/`](test/spec/) | The **shared** cross-runtime fixtures (`*.tsv`), run by EVERY runtime. Format and rules: [`test/AGENTS.md`](test/AGENTS.md). |
 | [`ts/test/`](ts/test/) | `multisource.test.ts` (the main suite), `parity.test.ts` (runs `test/spec/*.tsv`), `perf.test.ts`, `debug-model.test.ts`, `doc-examples.test.ts`, and the fixture source files used as resolver inputs (`t0*.jsonic`, `t04.foo`, `k0*.{jsonic,js,json,jsc}`, `e0*.jsonic`, `f01/`, `rel/`). |
-| [`go/`](go/) tests | `multisource_test.go` (main), `parity_test.go` (runs `test/spec/*.tsv`), plus `fs_test.go`, `resolver_test.go`, `preload_test.go`, `deps_test.go`, `nested_test.go`, `cycle_test.go`, `colon_chain_test.go`, and `helpers_test.go` (`makeJsonic` and the test `jsonProcessor`). |
+| [`go/`](go/) tests | `multisource_test.go` (main), `parity_test.go` (runs `test/spec/*.tsv`), plus `fs_test.go`, `resolver_test.go`, `preload_test.go`, `deps_test.go`, `nested_test.go`, `cycle_test.go`, `limits_test.go`, `root_test.go`, `colon_chain_test.go`, and `helpers_test.go` (`makeJsonic` and the test `jsonProcessor`). |
 | [`rs/tests/`](rs/tests/) | `parity_test.rs` (runs `test/spec/*.tsv`), `multisource_test.rs` (main), `file_corpus_test.rs` (the real `ts/test/*` files), `untrusted_test.rs`, `divergence_test.rs`, `debug_model_test.rs`, `perf_test.rs`, `version_test.rs`. |
 | [`DIVERGENCE.md`](DIVERGENCE.md) | Where a port produces a different result for the same input, with the measured table and who owns the repair. |
 | `ts/doc/`, `go/doc/` | Per-runtime Diátaxis docs — `tutorial.md`, `guide.md`, `reference.md`, `concepts.md`. |
@@ -156,14 +156,15 @@ change behaviour:
 Do not let the Go behaviour drift from TS. The Go port now covers the TS
 surface — three resolvers (`mem`/`file`/`pkg`), the dependency-tree
 builder (`DependencyMap`/`Dependency`/`TOP` via `ParseMeta`), folder
-preload (`PreloadFiles`/`PreloadOptions`), cycle detection, and
+preload (`PreloadFiles`/`PreloadOptions`), cycle detection, the depth
+and load limits (`MaxDepth`/`MaxIncludes`), the `Root` confinement, and
 path-diving integration — with two deliberate gaps:
 
-1. **The `js` kind.** `makeJavaScriptProcessor` executes a JavaScript
-   module via `require`; Go has no JS runtime, so `.js` sources are
-   unsupported and `.js` is not a Go implicit extension (Go's default is
-   `.jsonic .jsc .json`). A `@foo.js` reference falls through to the
-   raw-string processor.
+1. **No JavaScript processor.** TypeScript exports
+   `makeJavaScriptProcessor`, which executes a module via `require`, for
+   an application to register. No port registers one by default, so a
+   `@foo.js` reference is raw text everywhere unless a TypeScript
+   application opts in. Go has no JS runtime and so no counterpart.
 2. **Processor aliasing.** A TS processor entry may be a *string* naming
    another kind (`{ conf: 'jsonic' }`, one level of aliasing); Go's
    `Processor` map values are always functions, so register the function.
@@ -190,14 +191,15 @@ and here rather than silently diverging.
   reference is wrongly reported as not found.
   A resolver fills in `src`/`found`/`search` and may rewrite `full`/`kind`
   when it matches an **implicit extension** (`implictExt`, default
-  `.jsonic .jsc .json .js`) or a folder `index.*` file (`buildPotentials`
+  `.jsonic .jsc .json`) or a folder `index.*` file (`buildPotentials`
   in `resolver/mem.ts`).
 - **Processor map.** `kind` selects a `Processor` (`getProcessor`, with
   one level of string aliasing). Defaults: `''` → raw string,
   `jsonic`/`jsc` → re-parse with the live engine (no `json` default: a
-  `.json` source is raw text until the application registers a processor),
-  `js` → `require` the module. Unknown extension falls back to the `''`
-  (raw-string) processor.
+  `.json` source is raw text until the application registers a processor).
+  There is no `js` default either: a `.js` source is raw text unless a
+  TypeScript application registers `makeJavaScriptProcessor`. Unknown
+  extension falls back to the `''` (raw-string) processor.
 - **Splice.** For a `pair` source (`{@foo}`), the loaded map is merged
   into the grandparent node via `ctx.cfg.map.merge` / `extend` / plain
   `Object.assign`; otherwise the resolved value becomes the rule node.
@@ -210,6 +212,16 @@ and here rather than silently diverging.
   recursing to a stack overflow. The check is against the ancestor chain,
   so a diamond (one source included from two branches) is reuse, not a
   cycle. Fixtures: `test/spec/errors.tsv`.
+- **Limits.** A chain of sources nesting deeper than `maxDepth` (default
+  64) raises `multisource_depth`, and a top-level parse that would load
+  more than `maxIncludes` sources (default 10,000, every reference
+  counted, nested ones included) raises `multisource_includes`. Both
+  name the source that would have crossed the limit. Fixtures:
+  `test/spec/limits.tsv`.
+- **Root.** The file and pkg resolvers take an opt-in root (`root` in
+  TS, `Root` in Go, `with_root` in Rust). A candidate path is resolved,
+  links followed, and compared to the resolved root by whole segment; a
+  path outside it, or a link that leads nowhere, reads as not found.
 - **A processing failure propagates.** A nested `@missing` inside a loaded
   source, or malformed `.json` content, fails the whole parse in every
   runtime (Go carries it back through `Resolution.Err`); the raw source
@@ -363,8 +375,9 @@ What "correct" means here, in order of authority:
    `pub const VERSION` in `rs/src/lib.rs`. `ts/test/version.test.ts`,
    `go/version_test.go` and `rs/tests/version_test.rs` fail the build if
    they drift; `make version-rs V=x.y.z` moves the Rust pair together.
-3. **The Go surface matches TS except the two deliberate gaps** (the `js`
-   kind and processor string-aliasing — see "Authority and alignment rules").
+3. **The Go surface matches TS except the two deliberate gaps** (no
+   counterpart to the opt-in JavaScript processor, and processor
+   string-aliasing — see "Authority and alignment rules").
    A new gap must be documented in `go/doc/concepts.md` and here, never
    silently introduced.
 
@@ -607,7 +620,7 @@ They stay in the Makefile because removing them is a separate change.
 
 ## Error codes
 
-This package declares two error codes, in `ts/src/multisource.ts` via
+This package declares four error codes, in `ts/src/multisource.ts` via
 `tn.options({ error: …, hint: … })`, mirrored exactly in `go/plugin.go`
 and `rs/src/lib.rs`:
 
@@ -615,19 +628,19 @@ and `rs/src/lib.rs`:
 | --- | --- |
 | `multisource_not_found` | a reference cannot be resolved to any source — the message names the path and the hint lists every search path tried |
 | `multisource_cycle` | a reference resolves to one of its own ancestors, so including it would loop forever; the hint prints the loop. (A diamond — one source included from two branches — is reuse, not a cycle.) |
+| `multisource_depth` | loading a source would nest sources more than `maxDepth` deep (default 64). Each source is parsed inside the parse that referenced it, so an unbounded chain would exhaust the stack. |
+| `multisource_includes` | a top-level parse would load more than `maxIncludes` sources (default 10,000). A source referencing another twice doubles the work at every level below it. |
 
-The Rust port declares a THIRD code, `multisource_depth`, which the
-other two do not have. A nested source is parsed inside the parse that
-referenced it, and a Rust thread's stack does not grow, so an unbounded
-chain aborted the process; the cap turns that into an error. See
-[`DIVERGENCE.md`](DIVERGENCE.md).
-
-The two canonical codes are exercised by the shared fixtures
-([`test/spec/errors.tsv`](test/spec/errors.tsv)). It also *raises* codes it
+The codes are exercised by the shared fixtures
+([`test/spec/errors.tsv`](test/spec/errors.tsv),
+[`test/spec/limits.tsv`](test/spec/limits.tsv)). It also *raises* codes it
 inherits from the engine and `@tabnas/jsonic` — `unexpected` is exercised by
 a fixture here (malformed `.json` content propagating out of a processor).
 Inherited codes are not redeclared; overriding one means adding it to the
 `error` table, which is a deliberate behaviour change.
+
+The machine-readable list is [`tabnas.plugin.json`](tabnas.plugin.json)
+(`errorCodes`). Keep it in step with the table.
 
 ## Untrusted input
 
@@ -642,12 +655,13 @@ hostile text.
 - Never derive a tool call, shell command, file path or URL from parsed
   content beyond the resolver contract — references resolve only through the
   configured resolvers (`mem`/`file`/`pkg`) and their search paths; never
-  widen a resolver's reach to make a document load, and never let the `js`
-  kind (which `require`s, i.e. executes, the module) near sources from
-  outside the system. The Rust port has no `js` kind at all, and its
-  `FileResolver::with_root` / `PkgResolver::with_root` confine every
-  candidate path to one directory: prefer them for content from outside
-  the system.
+  widen a resolver's reach to make a document load, and never register
+  the opt-in `js` processor (which `require`s, i.e. executes, the module)
+  for sources from outside the system. The file and pkg resolvers take a
+  root (`root` in TS, `Root` in Go, `with_root` in Rust) that confines
+  every candidate path to one directory: set one for content from
+  outside the system. `maxDepth` and `maxIncludes` bound how much a
+  document can make one parse load.
 - Preserve provenance — pass `meta.multisource.deps = {}` and the plugin
   records the `tar → src` dependency map of every file the parse touched, so
   a spliced value can be audited back to its source.

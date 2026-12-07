@@ -53,6 +53,10 @@
 //! - A cycle between sources raises `multisource_cycle`, and a chain
 //!   longer than [`MultiSourceOptions::max_depth`] raises
 //!   `multisource_depth`, so neither hangs nor overflows the stack.
+//! - A parse that would load more than
+//!   [`MultiSourceOptions::max_includes`] sources raises
+//!   `multisource_includes`, so a source that references another twice
+//!   at every level cannot multiply into millions of loads.
 //!
 //! A loaded value is still data, never instructions, and splicing is not
 //! sanitising: escaping for SQL, HTML or a shell remains the caller's job.
@@ -115,9 +119,16 @@ pub const DEFAULT_MARKCHAR: &str = "@";
 /// Each nested source is parsed inside the parse that referenced it, so
 /// the chain runs on the call stack. Without a cap a chain of a few
 /// thousand sources with no cycle in it overflows that stack and aborts
-/// the process, which is why this is a cap rather than a note. See
-/// `DIVERGENCE.md`.
+/// the process, which is why this is a cap rather than a note.
 pub const DEFAULT_MAX_DEPTH: usize = 64;
+
+/// How many sources one top-level parse may load before it is failed.
+///
+/// A source is loaded again each time it is referenced, so a source
+/// that references another twice doubles the work at every level below
+/// it: twenty such levels are a million loads, far inside
+/// [`DEFAULT_MAX_DEPTH`].
+pub const DEFAULT_MAX_INCLUDES: usize = 10_000;
 
 // ---------------------------------------------------------------------
 // Path specs and resolutions
@@ -344,6 +355,9 @@ pub struct MultiSourceOptions {
     pub deps: Option<Arc<Mutex<DependencyMap>>>,
     /// How deep a chain of sources may nest. See [`DEFAULT_MAX_DEPTH`].
     pub max_depth: usize,
+    /// How many sources one top-level parse may load, counting every
+    /// reference, nested ones included. See [`DEFAULT_MAX_INCLUDES`].
+    pub max_includes: usize,
 }
 
 impl fmt::Debug for MultiSourceOptions {
@@ -358,6 +372,7 @@ impl fmt::Debug for MultiSourceOptions {
             .field("fs", &self.fs.as_ref().map(|_| "<SourceFs>"))
             .field("deps", &self.deps.as_ref().map(|_| "<DependencyMap>"))
             .field("max_depth", &self.max_depth)
+            .field("max_includes", &self.max_includes)
             .finish_non_exhaustive()
     }
 }
@@ -381,6 +396,7 @@ impl MultiSourceOptions {
             fs: None,
             deps: None,
             max_depth: DEFAULT_MAX_DEPTH,
+            max_includes: DEFAULT_MAX_INCLUDES,
         }
     }
 
@@ -474,6 +490,12 @@ impl MultiSourceOptions {
         self
     }
 
+    /// Set how many sources one top-level parse may load.
+    pub fn with_max_includes(mut self, max_includes: usize) -> Self {
+        self.max_includes = max_includes;
+        self
+    }
+
     /// The processor for `kind`, resolving one level of aliasing and
     /// falling back to the [`NONE`] entry, as `getProcessor` does.
     pub fn processor_for(&self, kind: &str) -> Option<Arc<dyn Processor>> {
@@ -525,10 +547,9 @@ pub fn default_processors() -> IndexMap<String, ProcessorEntry> {
 /// by default: an extensionless reference still finds a `.json` file, and
 /// the processor the caller registers for that kind, if any, reads it.
 ///
-/// `.js` is deliberately absent: the TypeScript `js` kind `require`s,
-/// which is to say executes, the module, and Rust has no JavaScript
-/// runtime to do that in. The Go port leaves it out for the same reason.
-/// See `DIVERGENCE.md`.
+/// `.js` is absent, as it is in TypeScript and Go: a `.js` source is
+/// text unless the application registers a processor that runs it, and
+/// only TypeScript ships one.
 pub fn default_implicit_ext() -> Vec<String> {
     vec![
         ".jsonic".to_string(),
@@ -718,6 +739,7 @@ fn child_meta(
     parents: &[String],
     dive: Option<&Value>,
     ticket: &str,
+    loaded: usize,
 ) -> Value {
     let mut child = meta_object(parent).cloned().unwrap_or_default();
 
@@ -741,6 +763,9 @@ fn child_meta(
     // The slot this nested parse records a diagnostic under, so the
     // load below reads back its own report and no other parse's.
     entry.insert(REPORT_TICKET.to_string(), Value::String(ticket.to_string()));
+    // How many sources the top-level parse had loaded, this one included,
+    // when this one was: where the nested parse's own count starts.
+    entry.insert(LOADS_KEY.to_string(), Value::Number(loaded as f64));
     child.insert(RULE_NAME.to_string(), Value::object(entry));
 
     if let Some(path) = &resolution.spec.path {
@@ -859,6 +884,80 @@ impl LastReport {
 /// reads it back.
 const REPORT_TICKET: &str = "report";
 
+/// The metadata key, and the `context.u` key of a top-level parse, that
+/// carry a load count.
+const LOADS_KEY: &str = "loads";
+
+/// The sources each parse has loaded, for [`MultiSourceOptions::max_includes`].
+///
+/// The limit is on the whole top-level parse, but every nested parse
+/// has a context of its own and none of them can hold a shared counter.
+/// So a nested parse starts from the total handed down in its metadata,
+/// counts what it and its own nested parses load in a slot under its
+/// ticket, and the loading action takes that slot and adds it to its
+/// own count when the nested parse returns. A slot therefore lives no
+/// longer than the load it counts, and a processor that parses its
+/// source twice counts both parses in the same slot. A top-level parse
+/// has no ticket, and counts in `context.u` instead.
+#[derive(Default)]
+struct LoadCount {
+    slots: Mutex<BTreeMap<String, usize>>,
+}
+
+impl LoadCount {
+    /// The sources the top-level parse has loaded so far.
+    fn so_far(&self, context: &Context) -> usize {
+        let base = match meta_get(&context.meta, RULE_NAME).and_then(|e| meta_get(e, LOADS_KEY)) {
+            Some(Value::Number(count)) if *count > 0.0 => *count as usize,
+            _ => 0,
+        };
+        base + self.own(context)
+    }
+
+    fn own(&self, context: &Context) -> usize {
+        match meta_multisource_string(&context.meta, REPORT_TICKET) {
+            Some(ticket) => self
+                .slots
+                .lock()
+                .ok()
+                .and_then(|slots| slots.get(&ticket).copied())
+                .unwrap_or(0),
+            None => match context.u.get(LOADS_KEY) {
+                Some(Value::Number(count)) => *count as usize,
+                _ => 0,
+            },
+        }
+    }
+
+    fn add(&self, context: &mut Context, count: usize) {
+        if count == 0 {
+            return;
+        }
+        match meta_multisource_string(&context.meta, REPORT_TICKET) {
+            Some(ticket) => {
+                if let Ok(mut slots) = self.slots.lock() {
+                    *slots.entry(ticket).or_insert(0) += count;
+                }
+            }
+            None => {
+                let own = self.own(context) + count;
+                context
+                    .u
+                    .insert(LOADS_KEY.to_string(), Value::Number(own as f64));
+            }
+        }
+    }
+
+    /// What the nested parse under `ticket` loaded, freeing its slot.
+    fn take(&self, ticket: &str) -> usize {
+        self.slots
+            .lock()
+            .ok()
+            .and_then(|mut slots| slots.remove(ticket))
+            .unwrap_or(0)
+    }
+}
+
 // ---------------------------------------------------------------------
 // The plugin
 // ---------------------------------------------------------------------
@@ -938,6 +1037,9 @@ fn normalize(mut options: MultiSourceOptions) -> MultiSourceOptions {
     if options.max_depth == 0 {
         options.max_depth = DEFAULT_MAX_DEPTH;
     }
+    if options.max_includes == 0 {
+        options.max_includes = DEFAULT_MAX_INCLUDES;
+    }
     options
 }
 
@@ -960,6 +1062,7 @@ fn install(parser: &mut Tabnas, options: Arc<MultiSourceOptions>) -> Result<(), 
     // parser, and a derived instance gets its own.
     let nested = Arc::new(NestedParser::default());
     let reports = Arc::new(LastReport::default());
+    let loads = Arc::new(LoadCount::default());
 
     parser
         .set_options(|engine| {
@@ -974,6 +1077,10 @@ fn install(parser: &mut Tabnas, options: Arc<MultiSourceOptions>) -> Result<(), 
             engine.error.insert(
                 "multisource_depth".to_string(),
                 "source nesting is too deep: {path}".to_string(),
+            );
+            engine.error.insert(
+                "multisource_includes".to_string(),
+                "too many sources loaded: {path}".to_string(),
             );
             engine.hint.insert(
                 "multisource_not_found".to_string(),
@@ -992,6 +1099,14 @@ fn install(parser: &mut Tabnas, options: Arc<MultiSourceOptions>) -> Result<(), 
                  Each source is loaded inside the parse that referenced it, so an \
                  unbounded chain would exhaust the stack. Raise max_depth if the \
                  chain is genuine."
+                    .to_string(),
+            );
+            engine.hint.insert(
+                "multisource_includes".to_string(),
+                "Loading {path} would load more than {max} sources in one parse.\n\n\
+                 A source is loaded again each time it is referenced, so a source \
+                 that references another twice doubles the work at every level \
+                 below it. Raise max_includes if the document genuinely needs more."
                     .to_string(),
             );
         })
@@ -1019,6 +1134,7 @@ fn install(parser: &mut Tabnas, options: Arc<MultiSourceOptions>) -> Result<(), 
     let action_options = Arc::clone(&options);
     let action_nested = Arc::clone(&nested);
     let action_reports = Arc::clone(&reports);
+    let action_loads = Arc::clone(&loads);
 
     let directive = DirectiveOptions::new(name.clone(), markchar)
         .with_rules(
@@ -1034,6 +1150,7 @@ fn install(parser: &mut Tabnas, options: Arc<MultiSourceOptions>) -> Result<(), 
                 &action_options,
                 &action_nested,
                 &action_reports,
+                &action_loads,
                 rule,
                 context,
             )
@@ -1276,6 +1393,7 @@ fn directive_action(
     options: &Arc<MultiSourceOptions>,
     nested: &Arc<NestedParser>,
     reports: &Arc<LastReport>,
+    loads: &Arc<LoadCount>,
     rule: &mut Rule,
     context: &mut Context,
 ) -> Result<Option<Token>, ActionError> {
@@ -1373,6 +1491,24 @@ fn directive_action(
         );
     }
 
+    let loaded = loads.so_far(context);
+    if loaded >= options.max_includes {
+        return fail(
+            reports,
+            rule,
+            context,
+            "multisource_includes",
+            vec![
+                ("path".to_string(), Value::String(fullpath)),
+                (
+                    "max".to_string(),
+                    Value::Number(options.max_includes as f64),
+                ),
+            ],
+        );
+    }
+    loads.add(context, 1);
+
     if let Some(deps) = &options.deps {
         let target = parents.last().cloned().unwrap_or_else(|| TOP.to_string());
         if let Ok(mut deps) = deps.lock() {
@@ -1389,7 +1525,14 @@ fn directive_action(
 
     let dive = rule.k.get("path").cloned();
     let ticket = reports.ticket();
-    let meta = child_meta(&context.meta, &resolution, &parents, dive.as_ref(), &ticket);
+    let meta = child_meta(
+        &context.meta,
+        &resolution,
+        &parents,
+        dive.as_ref(),
+        &ticket,
+        loaded + 1,
+    );
 
     let Some(parser) = nested.get() else {
         // The prepare hook publishes the instance for every parse whose
@@ -1411,6 +1554,9 @@ fn directive_action(
         };
         processor.process(&mut resolution, &input);
     }
+
+    let nested_loads = loads.take(&ticket);
+    loads.add(context, nested_loads);
 
     if let Some(error) = resolution.err.take() {
         // A source resolved but failed to process, typically a nested

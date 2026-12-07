@@ -1,0 +1,7 @@
+input	expected	opts
+@"a.jsonic"	ERROR:multisource_depth	{"mem":{"a.jsonic":"@\"b.jsonic\"","b.jsonic":"@\"c.jsonic\"","c.jsonic":"@\"d.jsonic\"","d.jsonic":"x:1"},"multisource":{"maxDepth":3}}
+@"a.jsonic"	{"x":1}	{"mem":{"a.jsonic":"@\"b.jsonic\"","b.jsonic":"@\"c.jsonic\"","c.jsonic":"@\"d.jsonic\"","d.jsonic":"x:1"},"multisource":{"maxDepth":4}}
+@"a.jsonic"	ERROR:multisource_includes	{"mem":{"a.jsonic":"x:@\"b.jsonic\",y:@\"b.jsonic\"","b.jsonic":"z:1"},"multisource":{"maxIncludes":2}}
+@"a.jsonic"	{"x":{"z":1},"y":{"z":1}}	{"mem":{"a.jsonic":"x:@\"b.jsonic\",y:@\"b.jsonic\"","b.jsonic":"z:1"},"multisource":{"maxIncludes":3}}
+p:@"b.jsonic",q:@"b.jsonic"	ERROR:multisource_includes	{"mem":{"b.jsonic":"z:1"},"multisource":{"maxIncludes":1}}
+p:@"b.jsonic",q:@"b.jsonic"	{"p":{"z":1},"q":{"z":1}}	{"mem":{"b.jsonic":"z:1"},"multisource":{"maxIncludes":2}}

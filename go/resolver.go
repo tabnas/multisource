@@ -19,6 +19,9 @@ type FileResolverOptions struct {
 	PathFinder func(spec string) string
 	// Preload maps full paths to content, consulted before reading from disk.
 	Preload map[string]string
+	// Root, when set, refuses any path that resolves outside this directory.
+	// A refused path reads as absent, whether or not it exists.
+	Root string
 }
 
 // MakeFileResolver creates a resolver that loads sources from the filesystem.
@@ -51,6 +54,7 @@ func MakeFileResolver(opts ...FileResolverOptions) Resolver {
 		}
 
 		v := resolveVFS(mopts, ctx)
+		root := confinement(v, o.Root)
 
 		full := v.canon(spec.Full)
 		res.Full = full
@@ -59,6 +63,9 @@ func MakeFileResolver(opts ...FileResolverOptions) Resolver {
 		res.Search = potentials
 
 		for _, p := range potentials {
+			if !root.allows(v, p) {
+				continue
+			}
 			if src, ok := o.Preload[p]; ok {
 				res.Full = p
 				res.Kind = extKind(p)
@@ -86,6 +93,9 @@ type PkgResolverOptions struct {
 	// working directory (OS filesystem) or from the root "." (injected
 	// filesystem).
 	Paths []string
+	// Root, when set, refuses any path that resolves outside this directory.
+	// A refused path reads as absent, whether or not it exists.
+	Root string
 }
 
 // MakePkgResolver creates a resolver that resolves references inside
@@ -112,7 +122,8 @@ func MakePkgResolver(opts ...PkgResolverOptions) Resolver {
 			return res
 		}
 
-		v := resolveVFS(mopts, ctx)
+		base := resolveVFS(mopts, ctx)
+		var v vfs = confinedVFS{base, confinement(base, o.Root)}
 
 		// A relative reference (./x, ../x) found inside a source loaded from a
 		// package is not a package name: resolve it against the containing
@@ -138,7 +149,7 @@ func MakePkgResolver(opts ...PkgResolverOptions) Resolver {
 		var roots []string
 		if len(o.Paths) > 0 {
 			roots = o.Paths
-		} else if _, isOS := v.(osVFS); isOS {
+		} else if _, isOS := base.(osVFS); isOS {
 			if cwd, err := os.Getwd(); err == nil {
 				roots = []string{cwd}
 			}
@@ -232,6 +243,11 @@ type vfs interface {
 	dir(p string) string
 	// canon returns the canonical lookup form of a (possibly relative) path.
 	canon(p string) string
+	// realPath returns the path a read of p would reach, links followed; ok
+	// is false for a link that leads nowhere.
+	realPath(p string) (string, bool)
+	// sep is this filesystem's path separator.
+	sep() string
 }
 
 // resolveVFS selects the filesystem view: a per-parse ctx.Meta["fs"] override,
@@ -248,6 +264,60 @@ func resolveVFS(opts *MultiSourceOptions, ctx *tabnas.Context) vfs {
 	return osVFS{}
 }
 
+// rootLimit is a resolver's root, resolved once per resolution. A nil one
+// allows everything.
+type rootLimit struct {
+	real string
+}
+
+// confinement resolves root through v. A root that cannot be resolved still
+// has to be compared against something, so it falls back to its lexical
+// form; a candidate that cannot be resolved is refused on its own account.
+func confinement(v vfs, root string) *rootLimit {
+	if root == "" {
+		return nil
+	}
+	real, ok := v.realPath(root)
+	if !ok {
+		real = v.canon(root)
+	}
+	return &rootLimit{real: real}
+}
+
+// allows reports whether p resolves, links followed, to the root or below
+// it, compared by whole segment: `..` cannot climb out, a sibling whose name
+// starts with the root's is not inside it, and a link inside the root is
+// judged by where it points. Mirrors the Rust port's with_root.
+func (r *rootLimit) allows(v vfs, p string) bool {
+	if r == nil {
+		return true
+	}
+	real, ok := v.realPath(p)
+	if !ok {
+		return false
+	}
+	sep := v.sep()
+	// "." on an injected filesystem is the whole of it.
+	if r.real == "." {
+		return real != ".." && !strings.HasPrefix(real, ".."+sep)
+	}
+	return real == r.real ||
+		strings.HasPrefix(real, strings.TrimSuffix(r.real, sep)+sep)
+}
+
+// confinedVFS reads through v, and reads a path outside the root as absent.
+type confinedVFS struct {
+	vfs
+	root *rootLimit
+}
+
+func (c confinedVFS) readFile(p string) (string, bool) {
+	if !c.root.allows(c.vfs, p) {
+		return "", false
+	}
+	return c.vfs.readFile(p)
+}
+
 // osVFS reads from the OS filesystem using absolute, OS-native paths.
 type osVFS struct{}
 
@@ -261,11 +331,39 @@ func (osVFS) readDir(p string) ([]fs.DirEntry, bool) {
 }
 func (osVFS) join(parts ...string) string { return filepath.Join(parts...) }
 func (osVFS) dir(p string) string         { return filepath.Dir(p) }
+func (osVFS) sep() string                 { return string(filepath.Separator) }
 func (osVFS) canon(p string) string {
 	if abs, err := filepath.Abs(p); err == nil {
 		return abs
 	}
 	return p
+}
+
+// realPath is the path a read of p would reach. Where p does not exist yet,
+// the deepest part that does is resolved and the rest re-attached. A link
+// that leads nowhere is refused, since its target could appear before the
+// read.
+func (v osVFS) realPath(p string) (string, bool) {
+	full := v.canon(p)
+	prefix := full
+	var rest []string
+	for {
+		if real, err := filepath.EvalSymlinks(prefix); err == nil {
+			for i := len(rest) - 1; i >= 0; i-- {
+				real = filepath.Join(real, rest[i])
+			}
+			return real, true
+		}
+		if _, err := os.Lstat(prefix); err == nil {
+			return "", false
+		}
+		parent := filepath.Dir(prefix)
+		if parent == prefix {
+			return full, true
+		}
+		rest = append(rest, filepath.Base(prefix))
+		prefix = parent
+	}
 }
 
 // ioVFS reads from an injected io/fs.FS using relative, slash-separated paths.
@@ -296,6 +394,10 @@ func (v ioVFS) readDir(p string) ([]fs.DirEntry, bool) {
 func (ioVFS) join(parts ...string) string { return fsClean(path.Join(parts...)) }
 func (ioVFS) dir(p string) string         { return path.Dir(fsClean(p)) }
 func (ioVFS) canon(p string) string       { return fsClean(p) }
+func (ioVFS) sep() string                 { return "/" }
+
+// realPath is lexical: an io/fs.FS has no links to follow.
+func (ioVFS) realPath(p string) (string, bool) { return fsClean(p), true }
 
 // fsClean normalizes a path into an io/fs.FS name: slash-separated, with "."
 // and ".." resolved and any leading slash removed. An empty result becomes ".".

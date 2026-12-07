@@ -5,11 +5,19 @@ import * as Path from 'node:path'
 import { type FST, MultiSourceOptions, Resolver, Resolution, resolvePathSpec, extKind, NONE } from '../multisource'
 import { Rule, Context } from '@tabnas/parser'
 import { buildPotentials } from './mem'
+import { makeConfine } from './root'
 
 
 export function makePkgResolver(options: {
   require: Function | string | string[]
+  root?: string  // Refuse any path that resolves outside this directory
 }): Resolver {
+  const confine = makeConfine(options.root)
+
+  // A path outside the root reads as absent, whether or not it exists.
+  const load = (path: string, fs: FST) =>
+    confine(path, fs, Path) ? read(path, fs) : undefined
+
   let useRequire: {
     resolve: (target: string, options?: any) => any
     main: {
@@ -190,7 +198,7 @@ function resolvefolder(path: string, fs: FST) {
   return folder
 }
 
-function load(path: string, fs: FST) {
+function read(path: string, fs: FST) {
   try {
     return fs.readFileSync(path).toString()
   }

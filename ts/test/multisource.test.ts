@@ -12,8 +12,11 @@ import { memfs } from 'memfs'
 import { Tabnas } from '@tabnas/parser'
 import { jsonic } from '@tabnas/jsonic'
 import { Debug } from '@tabnas/debug'
-import { MultiSource, MultiSourceOptions, preloadFiles } from '../dist/multisource'
-// import { makeJavaScriptProcessor } from '../dist/processor/js'
+import {
+  MultiSource, MultiSourceOptions, preloadFiles,
+  DEFAULT_MAX_DEPTH, DEFAULT_MAX_INCLUDES,
+} from '../dist/multisource'
+import { makeJavaScriptProcessor } from '../dist/processor/js'
 import { makeMemResolver } from '../dist/resolver/mem'
 import { makeFileResolver } from '../dist/resolver/file'
 import { makePkgResolver } from '../dist/resolver/pkg'
@@ -321,7 +324,7 @@ describe('multisource', () => {
   test('file-kind', () => {
     let j0 = new Tabnas().use(jsonic).use(MultiSource, {
       resolver: makeFileResolver(),
-      processor: { json: jsonProcessor },
+      processor: { json: jsonProcessor, js: makeJavaScriptProcessor() },
     })
 
     let deps = {}
@@ -532,7 +535,8 @@ describe('multisource', () => {
   test('pkg-no-path', () => {
     const j1 = new Tabnas().use(jsonic)
       .use(MultiSource, {
-        resolver: makePkgResolver({ require })
+        resolver: makePkgResolver({ require }),
+        processor: { js: makeJavaScriptProcessor() },
       })
 
     assert.deepEqual(j1.parse('z:@"jsonic-multisource-pkg-test"'), { z: 11 })
@@ -682,6 +686,7 @@ describe('multisource', () => {
   test('js-default-export', () => {
     let j0 = new Tabnas().use(jsonic).use(MultiSource, {
       resolver: makeFileResolver(),
+      processor: { js: makeJavaScriptProcessor() },
     })
 
     // JS module with exports.default - tests the out.default branch in js.ts
@@ -689,6 +694,217 @@ describe('multisource', () => {
     assert.deepEqual(
       j0.parse('a:1,d:@"../test/k05.js"', { multisource: { path: __dirname, deps } })
     , { a: 1, d: { f: 5 } })
+  })
+
+
+  // A .js source is text unless the application registers the processor
+  // that runs it, and .js is not an implicit extension.
+  test('js-is-text-by-default', () => {
+    const j = new Tabnas().use(jsonic).use(MultiSource, {
+      resolver: makeFileResolver(),
+    })
+    const meta = { multisource: { path: __dirname } }
+
+    assert.deepEqual(j.parse('d:@"../test/k02.js"', meta),
+      { d: NodeFs.readFileSync(NodePath.join(__dirname, '../test/k02.js'), 'utf8') })
+    assert.throws(() => j.parse('d:@"../test/k02"', meta),
+      (e: any) => 'multisource_not_found' === e.code)
+  })
+
+
+  test('depth-limit', () => {
+    const chain = (n: number) => {
+      const files: Record<string, string> = {}
+      for (let i = 0; i < n; i++) files[`c${i}.jsonic`] = `@"c${i + 1}.jsonic"`
+      files[`c${n}.jsonic`] = 'end:1'
+      return files
+    }
+    const parser = (files: Record<string, string>, opts: object = {}) =>
+      new Tabnas().use(jsonic).use(MultiSource, {
+        resolver: makeMemResolver(files), ...opts,
+      })
+
+    assert.equal(DEFAULT_MAX_DEPTH, 64)
+
+    // 64 sources may nest; the 65th is refused, naming it.
+    assert.deepEqual(parser(chain(63)).parse('@"c0.jsonic"'), { end: 1 })
+    assert.throws(() => parser(chain(64)).parse('@"c0.jsonic"'),
+      (e: any) => 'multisource_depth' === e.code &&
+        e.message.includes('c64.jsonic'))
+
+    assert.deepEqual(parser(chain(70), { maxDepth: 100 }).parse('@"c0.jsonic"'),
+      { end: 1 })
+    assert.throws(() => parser(chain(3), { maxDepth: 3 }).parse('@"c0.jsonic"'),
+      (e: any) => 'multisource_depth' === e.code)
+
+    // Zero, a negative or a non-number is the default.
+    for (const maxDepth of [0, -1, NaN, 'x']) {
+      assert.throws(() => parser(chain(64), { maxDepth }).parse('@"c0.jsonic"'),
+        (e: any) => 'multisource_depth' === e.code)
+    }
+  })
+
+
+  // Each level references the next twice: 2^22 loads without a limit.
+  test('includes-limit', () => {
+    const bomb: Record<string, string> = { 'l21.jsonic': 'x:1' }
+    for (let i = 0; i < 21; i++) {
+      bomb[`l${i}.jsonic`] = `a:@"l${i + 1}.jsonic",b:@"l${i + 1}.jsonic"`
+    }
+    const parser = (files: Record<string, string>, opts: object = {}) =>
+      new Tabnas().use(jsonic).use(MultiSource, {
+        resolver: makeMemResolver(files), ...opts,
+      })
+
+    assert.equal(DEFAULT_MAX_INCLUDES, 10000)
+
+    const start = Date.now()
+    assert.throws(() => parser(bomb).parse('@"l0.jsonic"'),
+      (e: any) => 'multisource_includes' === e.code &&
+        e.message.includes('l20.jsonic'))
+    assert.ok(Date.now() - start < 30000)
+
+    // The count is per top-level parse, across siblings and nesting.
+    const two = { 'a.jsonic': 'x:@"b.jsonic",y:@"b.jsonic"', 'b.jsonic': 'z:1' }
+    assert.deepEqual(parser(two, { maxIncludes: 3 }).parse('@"a.jsonic"'),
+      { x: { z: 1 }, y: { z: 1 } })
+    assert.throws(() => parser(two, { maxIncludes: 2 }).parse('@"a.jsonic"'),
+      (e: any) => 'multisource_includes' === e.code)
+    assert.throws(() => parser(two, { maxIncludes: 1 }).parse('p:@"b.jsonic",q:@"b.jsonic"'),
+      (e: any) => 'multisource_includes' === e.code)
+
+    // Each top-level parse starts again from zero.
+    const j = parser(two, { maxIncludes: 3 })
+    for (let i = 0; i < 3; i++) {
+      assert.deepEqual(j.parse('@"a.jsonic"'), { x: { z: 1 }, y: { z: 1 } })
+    }
+  })
+
+
+  test('file-root', () => {
+    const tmp = NodeFs.realpathSync(
+      NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), 'ms-root-')))
+    try {
+      const root = NodePath.join(tmp, 'root')
+      NodeFs.mkdirSync(NodePath.join(root, 'sub'), { recursive: true })
+      NodeFs.mkdirSync(NodePath.join(tmp, 'rootx'))
+      NodeFs.writeFileSync(NodePath.join(root, 'inside.jsonic'), 'a:1')
+      NodeFs.writeFileSync(NodePath.join(root, 'sub', 'ref.jsonic'),
+        'b:@"../inside.jsonic"')
+      NodeFs.writeFileSync(NodePath.join(tmp, 'outside.jsonic'), 'secret:1')
+      NodeFs.writeFileSync(NodePath.join(tmp, 'rootx', 'x.jsonic'), 'x:1')
+
+      const confined = new Tabnas().use(jsonic).use(MultiSource, {
+        resolver: makeFileResolver({ root }),
+      })
+      const open = new Tabnas().use(jsonic).use(MultiSource, {
+        resolver: makeFileResolver(),
+      })
+      const meta = { multisource: { path: root } }
+      const refused = (src: string) => assert.throws(
+        () => confined.parse(src, meta),
+        (e: any) => 'multisource_not_found' === e.code, src)
+
+      assert.deepEqual(confined.parse('@"inside.jsonic"', meta), { a: 1 })
+      assert.deepEqual(confined.parse('@"sub/ref.jsonic"', meta), { b: { a: 1 } })
+      assert.deepEqual(open.parse('@"../outside.jsonic"', meta), { secret: 1 })
+
+      refused('@"../outside.jsonic"')
+      refused('@"../missing.jsonic"')
+      refused('@"../outside"')
+      refused(JSON.stringify(NodePath.join(tmp, 'outside.jsonic')).replace(/^/, '@'))
+      refused('@"../rootx/x.jsonic"')
+
+      // A relative root names the directory a relative reference would.
+      const cwd = process.cwd()
+      try {
+        process.chdir(tmp)
+        const relative = new Tabnas().use(jsonic).use(MultiSource, {
+          resolver: makeFileResolver({ root: 'root' }),
+        })
+        assert.deepEqual(relative.parse('@"inside.jsonic"', meta), { a: 1 })
+        assert.throws(() => relative.parse('@"../outside.jsonic"', meta),
+          (e: any) => 'multisource_not_found' === e.code)
+      }
+      finally {
+        process.chdir(cwd)
+      }
+
+      // A preloaded path outside the root is refused like any other.
+      const preloaded = new Tabnas().use(jsonic).use(MultiSource, {
+        resolver: makeFileResolver({
+          root, preload: { [NodePath.join(tmp, 'outside.jsonic')]: 'p:1' },
+        }),
+      })
+      assert.throws(() => preloaded.parse('@"../outside.jsonic"', meta),
+        (e: any) => 'multisource_not_found' === e.code)
+
+      // Links are judged by where they point. Skipped where the platform
+      // refuses to create them.
+      try {
+        NodeFs.symlinkSync(NodePath.join(tmp, 'outside.jsonic'),
+          NodePath.join(root, 'link.jsonic'))
+        NodeFs.symlinkSync(NodePath.join(tmp, 'nothere.jsonic'),
+          NodePath.join(root, 'dangle.jsonic'))
+        NodeFs.symlinkSync(tmp, NodePath.join(root, 'up'), 'dir')
+        NodeFs.symlinkSync(NodePath.join(root, 'inside.jsonic'),
+          NodePath.join(root, 'alias.jsonic'))
+      }
+      catch (e: any) {
+        if ('EPERM' === e.code || 'EACCES' === e.code) return
+        throw e
+      }
+      refused('@"link.jsonic"')
+      refused('@"dangle.jsonic"')
+      refused('@"up/outside.jsonic"')
+      assert.deepEqual(confined.parse('@"alias.jsonic"', meta), { a: 1 })
+    }
+    finally {
+      NodeFs.rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+
+
+  test('file-root-injected-fs', () => {
+    const { fs } = memfs({
+      '/r/a.jsonic': 'a:1',
+      '/r/b.jsonic': '@"../o/c.jsonic"',
+      '/o/c.jsonic': 'c:1',
+    })
+    const j = new Tabnas().use(jsonic).use(MultiSource, {
+      resolver: makeFileResolver({ root: '/r' }),
+    })
+    const meta = { fs, multisource: { path: '/r' } }
+
+    assert.deepEqual(j.parse('@"a.jsonic"', meta), { a: 1 })
+    assert.throws(() => j.parse('@"/o/c.jsonic"', meta),
+      (e: any) => 'multisource_not_found' === e.code)
+    assert.throws(() => j.parse('@"b.jsonic"', meta),
+      (e: any) => 'multisource_not_found' === e.code)
+  })
+
+
+  test('pkg-root', () => {
+    const tmp = NodeFs.realpathSync(
+      NodeFs.mkdtempSync(NodePath.join(NodeOs.tmpdir(), 'ms-pkg-root-')))
+    try {
+      const pkg = NodePath.join(tmp, 'node_modules', 'confined-pkg')
+      NodeFs.mkdirSync(pkg, { recursive: true })
+      NodeFs.writeFileSync(NodePath.join(pkg, 'conf.jsonic'), 'k:1')
+      const app = NodePath.join(tmp, 'app')
+      NodeFs.mkdirSync(app)
+
+      const parse = (root: string) => new Tabnas().use(jsonic).use(MultiSource, {
+        resolver: makePkgResolver({ require: [app], root }),
+      }).parse('@"confined-pkg/conf.jsonic"')
+
+      assert.deepEqual(parse(tmp), { k: 1 })
+      assert.throws(() => parse(app),
+        (e: any) => 'multisource_not_found' === e.code)
+    }
+    finally {
+      NodeFs.rmSync(tmp, { recursive: true, force: true })
+    }
   })
 
 

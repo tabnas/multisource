@@ -7,13 +7,14 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tabnas::Value;
 use tabnas_multisource::{
     build_potentials, default_processor, ext_kind, plugin_with, preload_files_with,
     resolve_path_spec, source_dir, DependencyMap, FileResolver, MapFs, MapResolver,
     MultiSourceOptions, PkgResolver, PreloadOptions, ProcessorInput, Resolution, ResolverInput,
-    TOP,
+    DEFAULT_MAX_DEPTH, DEFAULT_MAX_INCLUDES, TOP,
 };
 
 use common::{make_with, to_json, with_json};
@@ -415,8 +416,7 @@ fn reuse_is_not_a_cycle() {
 
 /// An acyclic chain is still bounded: every link is parsed inside the
 /// parse that referenced it, so an unbounded one would run out of
-/// stack. Rust caps it where TypeScript and Go do not; see
-/// `DIVERGENCE.md`.
+/// stack.
 #[test]
 fn a_chain_deeper_than_the_cap_is_an_error_not_a_stack_overflow() {
     let depth = 4000;
@@ -444,6 +444,103 @@ fn the_depth_cap_is_configurable() {
         .with_max_depth(2),
     );
     assert_eq!(code_of(&parser, r#"@"a.jsonic""#), "multisource_depth");
+}
+
+/// c0 -> c1 -> ... -> cn, with cn holding `end:1`.
+fn chain(n: usize) -> MapResolver {
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    for level in 0..n {
+        files.insert(
+            format!("c{level}.jsonic"),
+            format!(r#"@"c{}.jsonic""#, level + 1),
+        );
+    }
+    files.insert(format!("c{n}.jsonic"), "end:1".to_string());
+    MapResolver::from_map(files)
+}
+
+/// 64 sources may nest and the 65th is refused, naming it. Mirrors the
+/// TypeScript `depth-limit` test.
+#[test]
+fn sixty_four_sources_may_nest() {
+    assert_eq!(DEFAULT_MAX_DEPTH, 64);
+    let open = make_with(MultiSourceOptions::new(chain(63)));
+    assert_eq!(parse_json(&open, r#"@"c0.jsonic""#), j!({"end":1}));
+
+    let error = make_with(MultiSourceOptions::new(chain(64)))
+        .parse(r#"@"c0.jsonic""#)
+        .expect_err("the 65th source is refused");
+    assert_eq!(error.code, "multisource_depth");
+    assert!(error.detail.contains("c64.jsonic"), "{}", error.detail);
+
+    let raised = make_with(MultiSourceOptions::new(chain(70)).with_max_depth(100));
+    assert_eq!(parse_json(&raised, r#"@"c0.jsonic""#), j!({"end":1}));
+
+    // Zero is the default.
+    let zero = make_with(MultiSourceOptions::new(chain(64)).with_max_depth(0));
+    assert_eq!(code_of(&zero, r#"@"c0.jsonic""#), "multisource_depth");
+}
+
+/// Each level references the next twice: 2^22 loads without a limit.
+/// Mirrors the TypeScript `includes-limit` test.
+#[test]
+fn the_sources_one_parse_loads_are_capped() {
+    assert_eq!(DEFAULT_MAX_INCLUDES, 10_000);
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    files.insert("l21.jsonic".to_string(), "x:1".to_string());
+    for level in 0..21 {
+        files.insert(
+            format!("l{level}.jsonic"),
+            format!(r#"a:@"l{0}.jsonic",b:@"l{0}.jsonic""#, level + 1),
+        );
+    }
+
+    let start = Instant::now();
+    let error = make_with(MultiSourceOptions::new(MapResolver::from_map(files)))
+        .parse(r#"@"l0.jsonic""#)
+        .expect_err("the loads are capped");
+    assert_eq!(error.code, "multisource_includes");
+    assert!(error.detail.contains("l20.jsonic"), "{}", error.detail);
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// The count is per top-level parse, across siblings and nesting, and
+/// each top-level parse starts again from zero.
+#[test]
+fn the_load_count_is_per_top_level_parse() {
+    let two = || {
+        sources([
+            ("a.jsonic", r#"x:@"b.jsonic",y:@"b.jsonic""#),
+            ("b.jsonic", "z:1"),
+        ])
+    };
+
+    let three = make_with(MultiSourceOptions::new(two()).with_max_includes(3));
+    for _ in 0..3 {
+        assert_eq!(
+            parse_json(&three, r#"@"a.jsonic""#),
+            j!({"x":{"z":1},"y":{"z":1}})
+        );
+    }
+
+    let nested = make_with(MultiSourceOptions::new(two()).with_max_includes(2));
+    assert_eq!(code_of(&nested, r#"@"a.jsonic""#), "multisource_includes");
+
+    let siblings = make_with(MultiSourceOptions::new(two()).with_max_includes(1));
+    assert_eq!(
+        code_of(&siblings, r#"p:@"b.jsonic",q:@"b.jsonic""#),
+        "multisource_includes"
+    );
+
+    let zero = make_with(MultiSourceOptions::new(two()).with_max_includes(0));
+    assert_eq!(
+        parse_json(&zero, r#"@"a.jsonic""#),
+        j!({"x":{"z":1},"y":{"z":1}})
+    );
 }
 
 // ---------------------------------------------------------------------

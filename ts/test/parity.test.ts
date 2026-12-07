@@ -23,7 +23,8 @@ import { jsonProcessor } from './json-processor'
 makeRunner({
   parse: (input, row) => {
     // The opts column carries the in-memory source set the case resolves
-    // against (`mem`), plus optional engine options (`options`). A real
+    // against (`mem`), plus optional engine options (`options`) and plugin
+    // options (`multisource`, e.g. `maxDepth`, `maxIncludes`). A real
     // filesystem cannot live in a fixture, so the file/pkg resolvers stay
     // covered by the in-language tests.
     const raw = row.named('opts')
@@ -34,6 +35,7 @@ makeRunner({
     const tn = new Tabnas().use(jsonic).use(MultiSource, {
       resolver: makeMemResolver(opts.mem ?? {}),
       processor: { json: jsonProcessor },
+      ...(opts.multisource ?? {}),
     })
     if (opts.options) tn.options(opts.options)
 

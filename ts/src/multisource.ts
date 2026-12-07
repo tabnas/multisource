@@ -11,7 +11,6 @@ import { Tabnas, Context, Rule, Plugin } from '@tabnas/parser'
 import { Directive, DirectiveOptions } from '@tabnas/directive'
 
 import { makeJsonicProcessor } from './processor/jsonic'
-import { makeJavaScriptProcessor } from './processor/js'
 
 type FST = typeof SystemFs
 
@@ -22,7 +21,14 @@ interface MultiSourceMeta {
   path?: string // Base path for this parse run.
   parents?: string[] // Parent source paths.
   deps?: DependencyMap // Provide an empty object to be filled.
+  loads?: { n: number } // Sources loaded so far in the top-level parse.
 }
+
+// How deep a chain of sources may nest, and how many sources one top-level
+// parse may load. A source referenced from two places is loaded twice, so a
+// few levels of repeated references multiply into millions of loads.
+const DEFAULT_MAX_DEPTH = 64
+const DEFAULT_MAX_INCLUDES = 10000
 
 // Unknown source reference file extension.
 const NONE = ''
@@ -43,6 +49,8 @@ type MultiSourceOptions = {
   processor?: { [kind: string]: Processor }
   implictExt?: string[]
   preload?: PreloadOptions // Preload files from folders into memory
+  maxDepth?: number // Deepest chain of nested sources (default 64)
+  maxIncludes?: number // Most sources one top-level parse loads (default 10000)
 }
 
 // The path to the source, including base prefix (if any).
@@ -100,6 +108,8 @@ const MultiSource: Plugin = (tn: Tabnas, popts: MultiSourceOptions) => {
   const markchar = popts.markchar as string
   const resolver = popts.resolver as Resolver
   const processor = popts.processor as { [kind: string]: Processor }
+  const maxDepth = limit(popts.maxDepth, DEFAULT_MAX_DEPTH)
+  const maxIncludes = limit(popts.maxIncludes, DEFAULT_MAX_INCLUDES)
 
   const { deep } = tn.util
 
@@ -114,6 +124,8 @@ const MultiSource: Plugin = (tn: Tabnas, popts: MultiSourceOptions) => {
     error: {
       multisource_not_found: 'source not found: {path}',
       multisource_cycle: 'source includes itself: {path}',
+      multisource_depth: 'source nesting is too deep: {path}',
+      multisource_includes: 'too many sources loaded: {path}',
     },
     hint: {
       // TODO: use $details for more explanation in error message.
@@ -124,6 +136,16 @@ const MultiSource: Plugin = (tn: Tabnas, popts: MultiSourceOptions) => {
         'Including {path} here would loop forever:\n\n{loop}\n\n' +
         'A source may be included from more than one place, but it cannot ' +
         'be an ancestor of itself.',
+      multisource_depth:
+        'Loading {path} would nest sources more than {max} deep.\n\n' +
+        'Each source is loaded inside the parse that referenced it, so an ' +
+        'unbounded chain would exhaust the stack. Raise maxDepth if the ' +
+        'chain is genuine.',
+      multisource_includes:
+        'Loading {path} would load more than {max} sources in one parse.\n\n' +
+        'A source is loaded again each time it is referenced, so a source ' +
+        'that references another twice doubles the work at every level ' +
+        'below it. Raise maxIncludes if the document genuinely needs more.',
     },
   })
 
@@ -184,6 +206,22 @@ const MultiSource: Plugin = (tn: Tabnas, popts: MultiSourceOptions) => {
         })
       }
 
+      if (maxDepth <= parents.length) {
+        return rule.parent?.o0.bad('multisource_depth', {
+          path: fullpath,
+          max: maxDepth,
+        })
+      }
+
+      const loads = loadCount(msmeta, ctx)
+      if (maxIncludes <= loads.n) {
+        return rule.parent?.o0.bad('multisource_includes', {
+          path: fullpath,
+          max: maxIncludes,
+        })
+      }
+      loads.n++
+
       let meta: any = {
         ...(ctx.meta || {}),
         fileName: res.path,
@@ -191,6 +229,7 @@ const MultiSource: Plugin = (tn: Tabnas, popts: MultiSourceOptions) => {
           ...msmeta,
           parents,
           path: res.full,
+          loads,
         },
       }
 
@@ -343,8 +382,20 @@ function getProcessor(kind: string, procmap: Record<string, Processor>): Process
 }
 
 
+// A limit that is not a positive number is the default, as zero is unset in
+// the Go and Rust ports. Infinity lifts it.
+function limit(value: unknown, fallback: number): number {
+  return 'number' === typeof value && 0 < value ? value : fallback
+}
+
+// One count per top-level parse, kept on that parse's context and handed by
+// reference to every nested parse beneath it.
+function loadCount(msmeta: MultiSourceMeta, ctx: Context): { n: number } {
+  return msmeta.loads ?? (ctx.u.multisource_loads ??= { n: 0 })
+}
+
+
 const jsonicProcessor = makeJsonicProcessor()
-const jsProcessor = makeJavaScriptProcessor()
 
 MultiSource.defaults = {
   markchar: '@',
@@ -353,10 +404,13 @@ MultiSource.defaults = {
     jsonic: jsonicProcessor,
     jsc: jsonicProcessor,
     // No `json` entry: a `.json` source is raw text, as any kind without a
-    // processor is, until the application registers one.
-    js: jsProcessor,
+    // processor is, until the application registers one. Nor a `js` entry:
+    // a `.js` source is text unless the application registers the processor
+    // that runs it (`@tabnas/multisource/processor/js`).
   },
-  implictExt: ['jsonic', 'jsc', 'json', 'js'],
+  implictExt: ['jsonic', 'jsc', 'json'],
+  maxDepth: DEFAULT_MAX_DEPTH,
+  maxIncludes: DEFAULT_MAX_INCLUDES,
 }
 
 // The source kind is the extension of the LAST path segment (without the
@@ -503,6 +557,8 @@ export type {
 
 export {
   MultiSource,
+  DEFAULT_MAX_DEPTH,
+  DEFAULT_MAX_INCLUDES,
   resolvePathSpec,
   extKind,
   isDriveAbsolute,

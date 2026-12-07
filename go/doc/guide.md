@@ -237,6 +237,53 @@ out, err := j.Parse(`{x: @missing}`)
 // err reports multisource_not_found ("source not found: missing")
 ```
 
+## Confine references to one directory
+
+A document chooses what its references name. When the document comes from
+outside your system, give the file or pkg resolver a `Root`, and the resolver
+reads nothing outside that directory:
+
+```go
+j := jsonic.Make()
+j.Use(tabnasmultisource.MultiSource, map[string]any{
+    "resolver": tabnasmultisource.MakeFileResolver(
+        tabnasmultisource.FileResolverOptions{Root: "/srv/app/config"}),
+    "path": "/srv/app/config",
+})
+
+out, err := j.Parse(`@"app.jsonic"`)        // reads /srv/app/config/app.jsonic
+out, err = j.Parse(`@"../secrets.jsonic"`)  // err reports multisource_not_found
+```
+
+The resolver follows symbolic links before the comparison, so it refuses a
+link inside the root that points outside it too. A refused path reads as not
+found, exactly as a missing one does. `PkgResolverOptions.Root` does the same
+for the pkg resolver.
+
+## Limit how much a document can load
+
+Two options bound the work one parse does. `maxDepth`, 64 by default, caps
+how deep sources may nest, and `maxIncludes`, 10,000 by default, caps how
+many sources one top-level parse loads, counting every reference:
+
+```go
+j := jsonic.Make()
+j.Use(tabnasmultisource.MultiSource, map[string]any{
+    "resolver": tabnasmultisource.MakeMemResolver(map[string]string{
+        "a.jsonic": `x:@"b.jsonic",y:@"b.jsonic"`,
+        "b.jsonic": "z:1",
+    }),
+    "maxIncludes": 3,
+})
+
+out, err := j.Parse(`@"a.jsonic"`)
+// out == map[x:map[z:1] y:map[z:1]]: a.jsonic, then b.jsonic twice
+```
+
+With `"maxIncludes": 2` the same parse fails with `multisource_includes`.
+Raise either limit when a document genuinely needs more; lower them for
+documents you do not trust.
+
 ## Track the dependency tree
 
 Sources can reference other sources, forming a tree. Pass an empty

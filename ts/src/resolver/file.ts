@@ -5,6 +5,7 @@ import * as Path from 'node:path'
 import { type FST, MultiSourceOptions, Resolver, Resolution, resolvePathSpec, extKind, isDriveAbsolute, NONE } from '../multisource'
 import { Rule, Context } from '@tabnas/parser'
 import { buildPotentials } from './mem'
+import { makeConfine } from './root'
 
 
 type PathFinder = (spec: any) => string
@@ -12,6 +13,7 @@ type PathFinder = (spec: any) => string
 type FileResolverOptions = {
   pathfinder?: PathFinder
   preload?: { [fullpath: string]: string }  // Preloaded file contents by full path
+  root?: string  // Refuse any path that resolves outside this directory
 }
 
 export function makeFileResolver(
@@ -20,6 +22,7 @@ export function makeFileResolver(
 
   let pathfinder: PathFinder | undefined
   let preload: { [fullpath: string]: string } | undefined
+  let root: string | undefined
 
   if ('function' === typeof pathfinderOrOpts) {
     pathfinder = pathfinderOrOpts
@@ -27,7 +30,10 @@ export function makeFileResolver(
   else if (null != pathfinderOrOpts) {
     pathfinder = pathfinderOrOpts.pathfinder
     preload = pathfinderOrOpts.preload
+    root = pathfinderOrOpts.root
   }
+
+  const confine = makeConfine(root)
 
   return function FileResolver(
     spec: any,
@@ -50,8 +56,12 @@ export function makeFileResolver(
 
       search.push(ps.full)
 
-      // Check preloaded files first, then fall back to disk.
-      src = preload?.[ps.full] ?? load(ps.full, fs)
+      // A path outside the root reads as absent, whether or not it exists.
+      // Then preloaded files, then disk.
+      const read = (path: string) =>
+        confine(path, fs, P) ? preload?.[path] ?? load(path, fs) : undefined
+
+      src = read(ps.full)
 
       if (null == src) {
         const potentials: string[] = []
@@ -77,7 +87,7 @@ export function makeFileResolver(
         search.push(...potentials)
 
         for (let path of potentials) {
-          src = preload?.[path] ?? load(path, fs)
+          src = read(path)
           if (null != src) {
             ps.full = path
             ps.kind = extKind(path)

@@ -65,7 +65,7 @@ added alongside it.
 ## 4. Drop the extension
 
 You rarely want to spell out `.jsonic` everywhere. By default the resolver
-tries a list of implicit extensions (`.jsonic`, `.jsc`, `.json`, `.js`) and
+tries a list of implicit extensions (`.jsonic`, `.jsc`, `.json`) and
 also looks for an `index` file inside a folder of that name:
 
 ```js
