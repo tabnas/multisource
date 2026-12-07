@@ -221,9 +221,9 @@ impl FileResolver {
     /// write needs a filesystem that enforces the boundary, not a
     /// resolver.
     ///
-    /// Neither the canonical TypeScript nor the Go port has this: they
-    /// resolve wherever the reference points. It is additive, so a
-    /// resolver without a root behaves exactly as they do.
+    /// TypeScript's `root` option and Go's `Root` field do the same. It
+    /// is opt-in: a resolver without a root resolves wherever a
+    /// reference points.
     pub fn with_root(mut self, root: impl Into<String>) -> Self {
         self.root = Some(root.into());
         self

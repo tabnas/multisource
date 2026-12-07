@@ -207,6 +207,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `multisource_not_found` | a reference resolves to no source; the hint lists every path tried |
 | `multisource_cycle` | a reference resolves to one of its own ancestors; the hint prints the loop |
 | `multisource_depth` | a chain of sources nests deeper than `max_depth` |
+| `multisource_includes` | a parse would load more than `max_includes` sources, counting every reference |
 
 A source included from two branches is reuse, not a cycle: the check is
 against the ancestor chain, not against everything already visited. A
@@ -214,8 +215,9 @@ failure inside a loaded source, such as a nested reference that resolves
 to nothing, fails the whole parse under the nested code rather than
 substituting the raw source text.
 
-`multisource_depth` has no counterpart in TypeScript or Go. It is
-recorded in [`../DIVERGENCE.md`](../DIVERGENCE.md).
+Both limits match TypeScript and Go: 64 levels and 10,000 sources by
+default. `MultiSourceOptions::with_max_depth` and `with_max_includes`
+raise them, and zero means the default.
 
 ## Untrusted input
 
@@ -234,19 +236,24 @@ loaded value is still hostile text.
   nothing at all is refused rather than guessed at. One thing the check
   cannot cover is a link created in the instant between the check and
   the read: a root whose contents another process can write needs a
-  filesystem that enforces the boundary. The confinement is additive:
-  without a root the resolvers behave exactly as TypeScript and Go do.
-- **A cycle ends in an error**, and a chain longer than `max_depth` ends
-  in one too, so neither hangs nor exhausts the stack.
+  filesystem that enforces the boundary. The confinement is opt-in, as
+  TypeScript's `root` option and Go's `Root` field are: without a root,
+  a resolver reads wherever a reference points.
+- **A cycle ends in an error**, and so do a chain deeper than
+  `max_depth` and a parse that would load more than `max_includes`
+  sources. A document can therefore neither hang the parse, exhaust the
+  stack, nor double its work at every level by referencing each source
+  twice.
 - **Provenance is available.** Pass `MultiSourceOptions::with_deps` a
   sink and the plugin records the target-to-source map of every source
   the parse touched, so a spliced value can be traced back.
 - **Parsing is not sanitising.** Loaded values are spliced verbatim;
   escaping for SQL, HTML or a shell remains the caller's job.
 
-There is no `js` kind. The TypeScript one calls `require`, which is to
-say it executes the module, and Rust has no JavaScript runtime; a `.js`
-reference falls through to the raw-text processor, as it does in Go.
+There is no `js` kind. TypeScript's opt-in one calls `require`, which
+is to say it executes the module, and Rust has no JavaScript runtime. A
+`.js` reference reads as raw text, as it does in TypeScript and Go
+unless the code that sets up the parser registers that processor.
 
 ## Dependencies
 
@@ -307,7 +314,7 @@ versions when it publishes this crate.
 Every parse result is the TypeScript one, and the shared fixtures in
 [`../test/spec`](../test/spec) hold all three runtimes to it. What
 differs is the shape of the API and the points where the host language
-has no way to say what JavaScript says. The measured list is in
+has no way to say what JavaScript says. The list is in
 [`../DIVERGENCE.md`](../DIVERGENCE.md); in outline:
 
 - **Configuration is typed.** `MultiSourceOptions` is a struct with
@@ -319,10 +326,11 @@ has no way to say what JavaScript says. The measured list is in
 - **The dependency tree is collected into a sink** the caller supplies,
   because a Rust parse metadata value cannot be written back to. `TOP`
   is a sentinel string rather than a `Symbol`, as in Go.
-- **There is no `js` kind**, for the reason given earlier.
-- **A chain of sources is capped** at `max_depth`, and every second
-  level of nesting moves to a fresh thread with a large stack, so a long
-  chain cannot exhaust the caller's stack. A level that cannot be given
+- **There is no `js` processor to opt into**, for the reason given
+  earlier.
+- **Every second level of nesting moves to a fresh thread** with a
+  large stack, so a chain as deep as `max_depth` allows cannot exhaust
+  the caller's stack. A level that cannot be given
   a thread fails the parse, rather than resuming the chain on a stack
   too small to hold it.
 

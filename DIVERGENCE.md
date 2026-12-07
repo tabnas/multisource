@@ -4,121 +4,24 @@ TypeScript is the canonical implementation; the Go and Rust ports track
 it. This file records where a port produces a **different result for the
 same input**.
 
-Two divergences are recorded, both in the Rust port, both deliberate,
-and both a consequence of what the host language can and cannot do.
+No divergence is recorded. The two that stood here, both in the Rust
+port, were closed in 0.7.0 by bringing TypeScript and Go to the Rust
+behaviour:
 
-## Why there is no executable register here
-
-The porting playbook asks for a divergence register: a fixture every
-port runs, so a row that stops being true fails the build, and a row
-that gets FIXED fails it too. Neither row below can be written as one.
-
-- The `js` kind needs a real file on disk AND a JavaScript runtime to
-  execute it. A shared fixture resolves against an in-memory map (see
-  [`test/AGENTS.md`](test/AGENTS.md)), and in that setting the canonical
-  TypeScript does not produce a value at all: its `js` processor calls
-  `require` on a path that is not a module and the resulting error is a
-  plain JavaScript error with no code, which the `ERROR:<code>` contract
-  cannot state.
-- The depth cap needs an input of several thousand sources. A fixture
-  row is one line of a TSV.
-
-The playbook's own escape hatch applies: where a register row cannot
-express a divergence, say so here and pin it with a test instead. Both
-rows are pinned by [`rs/tests/divergence_test.rs`](rs/tests/divergence_test.rs),
-which fails when the Rust side changes, so a repair goes red and names
-the row to delete.
-
-## How the columns below were measured
-
-- **Rust** was executed, by the tests named in each row.
-- **Go** was executed, in this repository, through the same in-memory
-  resolver the fixtures use.
-- **TypeScript** was executed, by its own suite in a wired checkout
-  (`cd ts && npm test`, with the sibling packages built). Each
-  TypeScript cell is cited to the assertion in the canonical suite that
-  measures it, or, where no assertion covers it, marked as read from
-  `ts/src/multisource.ts` and labelled as such. A cell read from source
-  is a claim about the code, not a measurement, and is written that way
-  rather than dressed up as one.
-
-## 1. There is no `js` kind
-
-The TypeScript `js` processor is
-[`ts/src/processor/js.ts`](ts/src/processor/js.ts), which calls
-`require(res.full)`: it EXECUTES the referenced module and takes its
-exports, or its `default` export, as the value. `js` is also one of the
-four default implicit extensions, so an extensionless reference can find
-a `.js` file and end up executing it.
-
-Neither Go nor Rust has a JavaScript runtime. Both leave the kind out,
-so a `.js` reference falls through to the raw-text processor and `.js`
-is not in the implicit-extension list.
-
-| input | TypeScript | Go | Rust |
-|---|---|---|---|
-| `d:@"k02.js"`, with `ts/test/k02.js` on disk | `{d: {e: 3}}` | the module text | the module text |
-| `d:@"k02"`, with only `ts/test/k02.js` on disk | `{d: {e: 3}}` | `ERROR:multisource_not_found` | `ERROR:multisource_not_found` |
-
-The TypeScript cells are the assertions in
-[`ts/test/multisource.test.ts`](ts/test/multisource.test.ts) `file-kind`
-(first row, executed by the canonical suite) and the documented
-`implictExt` default plus that same processor (second row, read from
-source: no canonical assertion covers an extensionless `.js`
-reference). The Go cells were executed here against the in-memory
-resolver; the Rust cells are pinned by `a_js_source_is_raw_text_here`
-and `a_js_file_is_not_found_by_an_extensionless_reference`.
-
-**Reason.** A `js` source is code, and loading one runs it. Rust would
-have to embed a JavaScript engine to reproduce the behaviour, and
-`AGENTS.md` already says never to let the `js` kind near sources from
-outside the system. Leaving the kind out is the safer of the two
-answers, and it is the answer Go already gives.
-
-**Who owns the repair.** Nobody, for now. Closing it means adding a
-JavaScript runtime as a dependency of a configuration-loading plugin,
-which is a larger decision than this port. It is recorded here so the
-gap is visible rather than discovered.
-
-## 2. A chain of sources is capped at `max_depth`
-
-A nested source is parsed inside the parse that referenced it, so a
-chain of sources is a chain of stack frames.
-
-| input | TypeScript | Go | Rust |
-|---|---|---|---|
-| a 4000-deep acyclic chain of one-line sources | a `RangeError` thrown out of the parse (read from source: nothing catches it) | `{"end":1}` | `ERROR:multisource_depth` |
-
-The Go cell was executed here. The Rust cell is pinned by
-`a_chain_deeper_than_the_cap_is_an_error`, and
-`a_chain_inside_the_cap_still_resolves` pins that an ordinary chain is
-unaffected. The TypeScript cell is read from source: the plugin wraps no
-nested parse in a `try`, so a stack overflow inside one reaches the
-caller as V8's `RangeError`, which carries no jsonic error code.
-
-**Reason.** Go is the odd one out in being fine: a goroutine stack grows
-on demand, so 4000 levels cost memory and nothing else. A Rust thread's
-stack does not grow, and an engine parse frame is large. Measured here,
-a debug build used about a third of a megabyte per level, so six levels
-exhausted the two megabytes a spawned thread gets by default and the
-process ABORTED. A process abort on input a document chose is exactly
-what the untrusted-input rules forbid.
-
-Two things answer it, and both are in the port:
-
-1. `processor::parse_nested` moves every second level of nesting onto a
-   fresh thread with an eight-megabyte stack, so the chain no longer
-   sits on one stack at all. This part is invisible: it changes no
-   result.
-2. `MultiSourceOptions::max_depth`, default 64, bounds the chain, and
-   exceeding it raises `multisource_depth` rather than consuming
-   unbounded memory and threads. This part is the divergence.
-
-**Who owns the repair.** The Rust port, and only if the canonical
-implementations grow a bound of their own. `max_depth` is an option, so
-a caller with a genuinely deeper chain raises it; the default exists so
-that a document, rather than the caller, cannot choose how much stack to
-use.
+- **A `.js` source is text in every port.** TypeScript no longer runs
+  one by default, and `.js` is no longer an implicit extension. Its
+  JavaScript processor stays exported, for an application that registers
+  it; see "Not divergences" below. The shared fixtures
+  [`test/spec/kinds.tsv`](test/spec/kinds.tsv) and
+  [`test/spec/implicit.tsv`](test/spec/implicit.tsv) hold every runtime
+  to both halves.
+- **A chain of sources is capped in every port.** Nesting deeper than
+  `maxDepth` (`MaxDepth` in Go, `max_depth` in Rust), 64 by default,
+  raises `multisource_depth`. Every port also caps the sources one
+  top-level parse loads, at `maxIncludes` (`MaxIncludes`,
+  `max_includes`), 10,000 by default, raising `multisource_includes`.
+  [`test/spec/limits.tsv`](test/spec/limits.tsv) holds every runtime to
+  both.
 
 ## Not divergences
 
@@ -138,9 +41,24 @@ readers.
   Go.
 - **Options are a struct with builder methods**, and a resolver or
   processor is a trait object, rather than entries on an open object.
-- **`multisource_depth` is a third error code.** It is declared in the
-  error and hint tables alongside the two canonical ones. Nothing else
-  in the catalogue changes.
+- **TypeScript ships an opt-in JavaScript processor**,
+  `@tabnas/multisource/processor/js`, which runs a `.js` source and
+  takes its exports as the value. Go and Rust have no JavaScript runtime
+  and so no counterpart. Without it registered, TypeScript reads a `.js`
+  source as text, as the ports do.
+
+## How the columns below were measured
+
+- **Rust** was executed, by the tests named in each row.
+- **Go** was executed, in this repository, through the same in-memory
+  resolver the fixtures use.
+- **TypeScript** was executed, by its own suite in a wired checkout
+  (`cd ts && npm test`, with the sibling packages built). Each
+  TypeScript cell is cited to the assertion in the canonical suite that
+  measures it, or, where no assertion covers it, marked as read from
+  `ts/src/multisource.ts` and labelled as such. A cell read from source
+  is a claim about the code, not a measurement, and is written that way
+  rather than dressed up as one.
 
 ## Where Rust matches TypeScript and Go does not
 

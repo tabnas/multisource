@@ -4,6 +4,7 @@ package tabnasmultisource
 
 import (
 	"io/fs"
+	"math"
 	"path"
 	"strings"
 
@@ -48,6 +49,26 @@ type MultiSourceOptions struct {
 	// so when FS is set the base Path and references resolve relative to the
 	// FS root rather than as absolute OS paths.
 	FS fs.FS
+
+	// MaxDepth is the deepest chain of nested sources, and MaxIncludes the
+	// most sources one top-level parse loads. Zero means the default.
+	MaxDepth    int
+	MaxIncludes int
+}
+
+// A source referenced from two places is loaded twice, so a few levels of
+// repeated references multiply into millions of loads.
+const (
+	DefaultMaxDepth    = 64
+	DefaultMaxIncludes = 10000
+)
+
+// limitOr returns limit, or fallback when limit is not positive.
+func limitOr(limit, fallback int) int {
+	if limit > 0 {
+		return limit
+	}
+	return fallback
 }
 
 // PathSpec represents a normalized path to a source.
@@ -318,6 +339,8 @@ func defaultOpts() *MultiSourceOptions {
 		},
 		ImplicitExt: []string{".jsonic", ".jsc", ".json"},
 		Resolver:    MakeMemResolver(map[string]string{}),
+		MaxDepth:    DefaultMaxDepth,
+		MaxIncludes: DefaultMaxIncludes,
 	}
 }
 
@@ -342,6 +365,8 @@ func withDefaults(o *MultiSourceOptions) *MultiSourceOptions {
 	if c.Resolver == nil {
 		c.Resolver = d.Resolver
 	}
+	c.MaxDepth = limitOr(c.MaxDepth, d.MaxDepth)
+	c.MaxIncludes = limitOr(c.MaxIncludes, d.MaxIncludes)
 	if c.ImplicitExt == nil {
 		c.ImplicitExt = d.ImplicitExt
 	} else {
@@ -392,6 +417,8 @@ func getOpts(m map[string]any) *MultiSourceOptions {
 			o.Processor[kind] = proc
 		}
 	}
+	o.MaxDepth = limitOr(toInt(m["maxDepth"]), o.MaxDepth)
+	o.MaxIncludes = limitOr(toInt(m["maxIncludes"]), o.MaxIncludes)
 	// `implictExt` is the canonical name (TS spells it that way); accept the
 	// Go field spelling too. Values may be a []string or the []any a JSON
 	// options blob produces, and an undotted extension is normalised here —
@@ -411,6 +438,25 @@ func getOpts(m map[string]any) *MultiSourceOptions {
 		break
 	}
 	return o
+}
+
+// toInt reads an int given as any Go integer, or as the float64 a decoded
+// JSON options blob produces. Returns 0 when absent or unusable.
+func toInt(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case int64:
+		return int(x)
+	case float64:
+		if x >= 1 && x <= float64(math.MaxInt32) {
+			return int(x)
+		}
+		if x > float64(math.MaxInt32) {
+			return math.MaxInt32
+		}
+	}
+	return 0
 }
 
 // toExtList reads an extension list given as []string or as the []any a

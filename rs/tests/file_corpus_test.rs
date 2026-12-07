@@ -4,8 +4,9 @@
 // cover this ground in their own languages and this file is the Rust
 // half.
 //
-// The files are read, never executed: see tests/divergence_test.rs for
-// the one kind that changes, and ../DIVERGENCE.md for why.
+// The files are read, never executed: a `.js` source is text unless the
+// application registers a processor that runs it, in every port, and only
+// TypeScript ships one.
 
 mod common;
 
@@ -120,10 +121,9 @@ fn the_file_kinds_select_their_processors() {
 /// each by a path relative to itself, so one reference exercises the
 /// kind table over real files.
 ///
-/// The `d` slot is where this port and the canonical part company, and
-/// deliberately: there is no `js` kind here, so the module is read as
-/// text rather than executed. The canonical gives `{"e":3}`. See
-/// `../DIVERGENCE.md` section 1 and `tests/divergence_test.rs`.
+/// The `d` slot holds the module as text, which is what every port
+/// gives by default. The canonical test registers TypeScript's opt-in
+/// JavaScript processor, and so reads `{"e":3}` there.
 #[test]
 fn a_jsc_source_loads_the_tree_of_kinds_beneath_it() {
     let parser = file_parser_with_json();
@@ -142,6 +142,39 @@ fn a_jsc_source_loads_the_tree_of_kinds_beneath_it() {
         )
         .expect("k02.js is on disk")),
         "a js source is text here, not the module's exports"
+    );
+}
+
+/// A `.js` source is text: no port runs one unless the application
+/// registers a processor that does. Ports the TypeScript
+/// `js-is-text-by-default` test.
+#[test]
+fn a_js_source_is_text() {
+    let value = file_parser()
+        .parse(r#"d:@"k02.js""#)
+        .expect("the file is read, just not executed");
+    assert_eq!(
+        to_json(&value)["d"],
+        serde_json::json!(std::fs::read_to_string(
+            std::path::Path::new(&ts_test_dir()).join("k02.js")
+        )
+        .expect("k02.js is on disk")),
+        "the module text is the value, not the module's exports"
+    );
+}
+
+/// `.js` is not an implicit extension, so an extensionless reference
+/// does not find `k02.js`.
+#[test]
+fn a_js_file_is_not_found_by_an_extensionless_reference() {
+    let error = file_parser()
+        .parse(r#"d:@"k02""#)
+        .expect_err("nothing but a .js file is there");
+    assert_eq!(error.code, "multisource_not_found");
+    assert!(
+        !error.hint.lines().any(|line| line.ends_with(".js")),
+        "the search does not consider .js: {}",
+        error.hint
     );
 }
 

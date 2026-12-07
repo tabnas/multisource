@@ -55,15 +55,15 @@ Four-quadrant [Diátaxis](https://diataxis.fr) docs:
 ## Differences from the TypeScript implementation
 
 The TypeScript package is canonical and the Go port tracks it, with one
-deliberate gap: **`.js` sources are not supported in Go**. In TypeScript,
-`makeJavaScriptProcessor` loads a `.js` reference by executing the JavaScript
-module (`require(...)`) and splicing in its exports; Go has no JavaScript
-runtime, so this cannot be ported. A `@foo.js` reference in Go falls through to
-the default raw-string processor, and `.js` is not among the default implicit
-extensions. (`.jsc` files are jsonic content, not JavaScript, and are fully
-supported.) Use `.jsonic`/`.jsc` sources, `.json` sources with a processor you
-register for the `json` kind, or a custom `Processor` if you embed your own
-interpreter.
+deliberate gap: **Go has no JavaScript processor**. TypeScript exports an
+opt-in `makeJavaScriptProcessor`, which loads a `.js` reference by executing
+the module (`require(...)`) and splicing in its exports; Go has no JavaScript
+runtime, so it cannot be ported. Neither runtime registers one by default, so
+a `@foo.js` reference reads as raw text in both, and `.js` is not among the
+default implicit extensions. (`.jsc` files are jsonic content, not JavaScript,
+and are fully supported.) Use `.jsonic`/`.jsc` sources, `.json` sources with a
+processor you register for the `json` kind, or a custom `Processor` if you
+embed your own interpreter.
 
 The full list of behavioural and idiom differences is in
 [Concepts: differences from the TypeScript implementation](doc/concepts.md#differences-from-the-typescript-implementation).

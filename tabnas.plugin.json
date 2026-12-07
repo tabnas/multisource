@@ -20,7 +20,9 @@
   },
   "errorCodes": [
     "multisource_not_found",
-    "multisource_cycle"
+    "multisource_cycle",
+    "multisource_depth",
+    "multisource_includes"
   ],
   "docs": "https://tabnas.dev/docs/packages",
   "repository": "https://github.com/tabnas/multisource",

@@ -9,7 +9,7 @@ contract. This file covers only what is specific to this crate.
 
 | Path | |
 |---|---|
-| `src/lib.rs` | the plugin: options, `PathSpec`, `Resolution`, the `Resolver` trait, the directive action (resolve, cycle check, depth check, dependency record, process, splice), the private `deep_merge` the `map.extend` splice uses, the grammar, `multisource`, `plugin`, `plugin_with`, `VERSION` |
+| `src/lib.rs` | the plugin: options, `PathSpec`, `Resolution`, the `Resolver` trait, the directive action (resolve, cycle check, depth check, load count, dependency record, process, splice), the private `deep_merge` the `map.extend` splice uses, the grammar, `multisource`, `plugin`, `plugin_with`, `VERSION` |
 | `src/resolver.rs` | `MapResolver`, `FileResolver`, `PkgResolver`, and the root confinement |
 | `src/processor.rs` | the `Processor` trait, the default processors (raw text, and the `jsonic` re-parse that `jsc` aliases), and `parse_nested` |
 | `src/preload.rs` | `PreloadOptions` and the folder scan |
@@ -18,7 +18,7 @@ contract. This file covers only what is specific to this crate.
 | `tests/multisource_test.rs` | the in-language port of `go/multisource_test.go`, `go/{cycle,deps,nested,colon_chain}_test.go` and the parts of `ts/test/multisource.test.ts` a fixture cannot express |
 | `tests/file_corpus_test.rs` | the real-filesystem cases over the same `ts/test/*` files the canonical suite loads, plus the package resolver and the preload scan on disk |
 | `tests/untrusted_test.rs` | hostile input: odd documents, odd source content, very long input, unbounded chains, and the sandbox root |
-| `tests/divergence_test.rs` | the Rust side of every row in `../DIVERGENCE.md` |
+| `tests/divergence_test.rs` | the Rust side of `../DIVERGENCE.md`: where Rust matches TypeScript and Go cannot |
 | `tests/debug_model_test.rs` | composition with `tabnas-debug`: the rule set, the entry rule, and the `val` to `multisource` edges |
 | `tests/perf_test.rs` | instance reuse beats rebuild-per-parse (`ts/test/perf.test.ts`) |
 | `tests/version_test.rs` | `Cargo.toml` == `VERSION` == `ts/package.json` == `go/multisource.go` |
@@ -74,8 +74,9 @@ function, in this order:
    would register a directive that can never match, so `install` reads
    `parser.rule_names()` and refuses instead.
 2. **The error and hint templates are registered** through `set_options`,
-   matching the TypeScript `tn.options({error, hint})` text exactly, plus
-   the Rust-only `multisource_depth` pair.
+   matching the TypeScript `tn.options({error, hint})` text exactly,
+   except that a hint names an option as this crate spells it
+   (`max_depth`, `max_includes`).
 3. **The live instance is published for nested parses.** See below.
 4. **The directive is applied** through `tabnas_directive::apply`, with
    the `pair` open rule gated on `r.lte('pk', 0)` as in TypeScript, and a
@@ -143,13 +144,31 @@ out whether or not the load failed. `tests/multisource_test.rs`
 `concurrent_failing_parses_keep_their_own_reports` is what keeps this
 honest.
 
+### The load count
+
+`max_includes` counts every source one top-level parse loads, and a
+nested source is a separate engine parse with a context of its own, so
+the count cannot live on a context alone:
+
+- A top-level parse counts in its context's `u` map.
+- A nested parse starts from the count its parent passes in
+  `meta.multisource.loads`, and counts its own loads in a `LoadCount`
+  slot keyed by its report ticket.
+- The parent TAKES that slot once the nested parse returns and adds it
+  to its own count, so a sibling loaded later sees every load before it,
+  and nothing outlives the parse that made it.
+
+The order is depth-first, as in TypeScript and Go: the bomb in
+`the_sources_one_parse_loads_are_capped` fails at `l20.jsonic` in every
+port, and `test/spec/limits.tsv` holds all three to the counts.
+
 ## Where the Rust shape differs
 
 Recorded in [`../DIVERGENCE.md`](../DIVERGENCE.md) and summarized in
 `README.md`. In short: the filesystem is a typed option rather than parse
 metadata, the dependency tree goes to a caller-supplied sink rather than
 into a metadata object, `TOP` is a sentinel string rather than a
-`Symbol`, there is no `js` kind, and a chain of sources is capped.
+`Symbol`, and there is no `js` processor to opt into.
 
 Two things the Rust port gets RIGHT where Go cannot, so do not "align"
 them to Go:

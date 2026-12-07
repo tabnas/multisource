@@ -23,26 +23,28 @@ func MultiSource(j *tabnas.Tabnas, pluginOpts map[string]any) error {
 		markChar = "@"
 	}
 
-	cfg := j.Config()
-
-	// Add the mark character to ender chars so built-in matchers stop there.
-	if cfg.EnderChars == nil {
-		cfg.EnderChars = make(map[rune]bool)
-	}
-	cfg.EnderChars[rune(markChar[0])] = true
-
 	// Message templates for the not-found error, matching the TS plugin's
 	// tn.options({error, hint}) registration.
 	j.SetOptions(tabnas.Options{
 		Error: map[string]string{
 			"multisource_not_found": "source not found: {path}",
 			"multisource_cycle":     "source includes itself: {path}",
+			"multisource_depth":     "source nesting is too deep: {path}",
+			"multisource_includes":  "too many sources loaded: {path}",
 		},
 		Hint: map[string]string{
 			"multisource_not_found": "The source path {path} was not found.\n\nSearch paths:\n{searchstr}",
 			"multisource_cycle": "Including {path} here would loop forever:\n\n{loop}\n\n" +
 				"A source may be included from more than one place, but it cannot " +
 				"be an ancestor of itself.",
+			"multisource_depth": "Loading {path} would nest sources more than {max} deep.\n\n" +
+				"Each source is loaded inside the parse that referenced it, so an " +
+				"unbounded chain would exhaust the stack. Raise maxDepth if the " +
+				"chain is genuine.",
+			"multisource_includes": "Loading {path} would load more than {max} sources in one parse.\n\n" +
+				"A source is loaded again each time it is referenced, so a source " +
+				"that references another twice doubles the work at every level " +
+				"below it. Raise maxIncludes if the document genuinely needs more.",
 		},
 	})
 
@@ -79,6 +81,7 @@ func MultiSource(j *tabnas.Tabnas, pluginOpts map[string]any) error {
 				}
 			}
 
+			st := state(ctx)
 			res, missing, perr := resolveSource(pathStr, opts, ctx, j)
 			var ce *cycleError
 			if errors.As(perr, &ce) {
@@ -87,10 +90,24 @@ func MultiSource(j *tabnas.Tabnas, pluginOpts map[string]any) error {
 					tkn = rule.Parent.O0
 				}
 				if tkn != nil {
-					ctx.ParseErr = tkn.Bad("multisource_cycle", map[string]any{
+					ctx.ParseErr = tkn.Bad("multisource_cycle", st.report("multisource_cycle", map[string]any{
 						"path": ce.Path,
 						"loop": strings.Join(ce.Loop, " -> "),
-					})
+					}))
+				}
+				return
+			}
+			var le *limitError
+			if errors.As(perr, &le) {
+				tkn := ctx.T0
+				if rule.Parent != nil && rule.Parent != tabnas.NoRule && rule.Parent.O0 != nil {
+					tkn = rule.Parent.O0
+				}
+				if tkn != nil {
+					ctx.ParseErr = tkn.Bad(le.Code, st.report(le.Code, map[string]any{
+						"path": le.Path,
+						"max":  le.Max,
+					}))
 				}
 				return
 			}
@@ -110,7 +127,7 @@ func MultiSource(j *tabnas.Tabnas, pluginOpts map[string]any) error {
 					tkn = rule.Parent.O0
 				}
 				if tkn != nil {
-					ctx.ParseErr = tkn.Bad(code, map[string]any{"path": pathStr})
+					ctx.ParseErr = tkn.Bad(code, st.nested(code, map[string]any{"path": pathStr}))
 				}
 				return
 			}
@@ -135,7 +152,7 @@ func MultiSource(j *tabnas.Tabnas, pluginOpts map[string]any) error {
 					tkn = rule.Parent.O0
 				}
 				if tkn != nil {
-					ctx.ParseErr = tkn.Bad("multisource_not_found", details)
+					ctx.ParseErr = tkn.Bad("multisource_not_found", st.report("multisource_not_found", details))
 				}
 				return
 			}
@@ -328,6 +345,61 @@ func (e *cycleError) Error() string {
 	return "multisource cycle: " + strings.Join(e.Loop, " -> ")
 }
 
+// limitError reports a source refused by MaxDepth or MaxIncludes.
+type limitError struct {
+	Code string
+	Path string
+	Max  int
+}
+
+func (e *limitError) Error() string {
+	return e.Code + ": " + e.Path
+}
+
+// parseState is shared by a top-level parse and every parse nested beneath
+// it: kept on the top-level context and handed down through the meta. It
+// counts the sources loaded, and keeps the details of the first multisource
+// error raised, so each level that re-raises it names the source at fault, as
+// the TypeScript exception does by propagating.
+type parseState struct {
+	loads  int
+	code   string
+	detail map[string]any
+}
+
+func state(ctx *tabnas.Context) *parseState {
+	if ms, ok := ctx.Meta["multisource"].(map[string]any); ok {
+		if st, ok := ms["state"].(*parseState); ok {
+			return st
+		}
+	}
+	if ctx.U == nil {
+		ctx.U = map[string]any{}
+	}
+	st, ok := ctx.U["multisource"].(*parseState)
+	if !ok {
+		st = &parseState{}
+		ctx.U["multisource"] = st
+	}
+	return st
+}
+
+// report records the first error raised, and returns its details.
+func (st *parseState) report(code string, detail map[string]any) map[string]any {
+	if st.code == "" {
+		st.code, st.detail = code, detail
+	}
+	return detail
+}
+
+// nested returns the details recorded for code by a nested parse, if any.
+func (st *parseState) nested(code string, fallback map[string]any) map[string]any {
+	if st.code == code && st.detail != nil {
+		return st.detail
+	}
+	return fallback
+}
+
 // metaParents returns the chain of enclosing source paths recorded under
 // ctx.Meta["multisource"]["parents"].
 func metaParents(ctx *tabnas.Context) []string {
@@ -369,30 +441,39 @@ func resolveSource(pathStr string, opts *MultiSourceOptions, ctx *tabnas.Context
 		return nil, &res, nil
 	}
 
+	full := res.Full
+	if full == "" {
+		full = res.Path
+	}
+	if full == "" {
+		full = "no-path"
+	}
+	parents := metaParents(ctx)
+	if cur := metaSourcePath(ctx); cur != "" {
+		parents = append(append([]string{}, parents...), cur)
+	}
+
 	// Cycle check. Without it, a -> b -> a recurses until the stack
 	// overflows, with no source position and no indication of which files
 	// are at fault. Compare against the ancestor chain, so a file included
 	// twice from different branches is still fine — that is reuse, not a
 	// cycle. Mirrors the TS action.
-	{
-		full := res.Full
-		if full == "" {
-			full = res.Path
-		}
-		if full == "" {
-			full = "no-path"
-		}
-		parents := metaParents(ctx)
-		if cur := metaSourcePath(ctx); cur != "" {
-			parents = append(append([]string{}, parents...), cur)
-		}
-		for i, p := range parents {
-			if p == full {
-				loop := append(append([]string{}, parents[i:]...), full)
-				return nil, nil, &cycleError{Path: full, Loop: loop}
-			}
+	for i, p := range parents {
+		if p == full {
+			loop := append(append([]string{}, parents[i:]...), full)
+			return nil, nil, &cycleError{Path: full, Loop: loop}
 		}
 	}
+
+	if maxDepth := limitOr(opts.MaxDepth, DefaultMaxDepth); maxDepth <= len(parents) {
+		return nil, nil, &limitError{Code: "multisource_depth", Path: full, Max: maxDepth}
+	}
+
+	st := state(ctx)
+	if maxIncludes := limitOr(opts.MaxIncludes, DefaultMaxIncludes); maxIncludes <= st.loads {
+		return nil, nil, &limitError{Code: "multisource_includes", Path: full, Max: maxIncludes}
+	}
+	st.loads++
 
 	// Build the dependency tree branch, mirroring the TypeScript action: when
 	// the parse meta carries a DependencyMap under multisource.deps, record
@@ -425,7 +506,7 @@ func resolveSource(pathStr string, opts *MultiSourceOptions, ctx *tabnas.Context
 	// any relative references inside res.Src resolve against this source's
 	// directory. The parent context (and its meta) are left unmodified.
 	childCtx := *ctx
-	childCtx.Meta = childMeta(ctx.Meta, &res)
+	childCtx.Meta = childMeta(ctx.Meta, &res, st)
 
 	proc := getProcessor(res.Kind, opts.Processor)
 	proc(&res, opts, &childCtx, j)
@@ -485,7 +566,7 @@ func sourceDir(p string) string {
 // updated to record path (the full path of the source about to be processed)
 // and parents (the chain of enclosing source paths). The parent map is not
 // mutated. Mirrors the meta construction in the TypeScript plugin action.
-func childMeta(parent map[string]any, res *Resolution) map[string]any {
+func childMeta(parent map[string]any, res *Resolution, st *parseState) map[string]any {
 	child := make(map[string]any, len(parent)+1)
 	for k, v := range parent {
 		child[k] = v
@@ -510,6 +591,7 @@ func childMeta(parent map[string]any, res *Resolution) map[string]any {
 	}
 	ms["path"] = res.Full
 	ms["parents"] = parents
+	ms["state"] = st
 
 	child["multisource"] = ms
 	return child

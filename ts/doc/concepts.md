@@ -60,7 +60,8 @@ Each resolver then differs only in *where* it looks:
 
 - **mem**. A `path → content` map. No I/O; ideal for tests and embedding.
 - **file**: `node:fs` (or a virtual `ctx.meta.fs`). Adds `node_modules`
-  walking and preload support.
+  walking and preload support, and takes a `root` that confines it to one
+  directory.
 - **pkg**. Node module resolution (`require.resolve`), then `node_modules`
   walks, then the filesystem.
 
@@ -74,7 +75,12 @@ source's `kind` (its extension without the dot). The default set:
 
 - `''` (the `NONE` fallback). Returns the raw string.
 - `jsonic` / `jsc`. Re-parse through the engine, enabling recursion.
-- `js`: `require` the module and unwrap a `.default` export.
+
+The package also exports a `js` processor, which `require`s the module and
+unwraps a `.default` export, but leaves it out of the default set. Loading a
+module runs it, which is a decision for whoever sets up the parser rather than
+for a document that happens to name a `.js` file, so a `.js` source is its raw
+text until you register the processor.
 
 Processor selection allows one level of *aliasing*: a string value names
 another kind, so `{ conf: 'jsonic' }` routes `.conf` files through the jsonic
@@ -111,9 +117,10 @@ list of *potentials* (`buildPotentials`) and try each in order:
 3. `path/index.<foldername> + ext` (a named folder index).
 
 The first existing source wins, and its actual extension sets the `kind` that
-chooses the processor. The default extension order is `.jsonic, .jsc, .json,
-.js`, the most specific format first. This is the same convention as Node's
-module resolution, which makes references feel familiar.
+chooses the processor. The default extension order is `.jsonic, .jsc, .json`,
+the most specific format first. This is the same convention as Node's module
+resolution, which makes references feel familiar. The order leaves out `.js`,
+so a reference without an extension never finds a module to run.
 
 "Has an extension" is judged on the **last path segment only** (`extKind`), so
 a dot in a parent folder (`/my.app/conf`, `a.d/foo`) does not suppress the
@@ -159,6 +166,39 @@ The check is against the *ancestor chain*, not against everything already
 visited, so including one source from two branches (a diamond), or twice from
 the same document, is reuse and remains legal.
 
+## Limits
+
+A chain with no cycle in it can still be long, and the plugin parses each
+source inside the parse that referenced it, so a long enough chain exhausts
+the stack. `maxDepth`, 64 by default, caps the chain: loading a source that
+would nest deeper raises `multisource_depth`.
+
+Reuse has a cost of its own. Every reference loads its source again, so a
+source that references another twice doubles the work at every level below
+it, and twenty such levels are a million loads with nothing deep or circular
+about them. `maxIncludes`, 10,000 by default, caps the sources one top-level
+parse loads, counting every reference, nested ones included. One more raises
+`multisource_includes`. Each top-level parse starts the count again.
+
+Both are options, so a parser you configure can allow a document more. The
+defaults exist so that a document alone cannot decide how much work a parse
+does.
+
+## Confining references to a directory
+
+A reference resolves wherever the resolver can reach, which for the file and
+pkg resolvers is the whole filesystem. Give either one a `root` and it checks
+every candidate path against that root first: it follows symbolic links in
+both, then compares them by whole path segment. So `@"../../secret"` resolves
+to nothing, a link inside the root passes only if its target does, and a
+refused path reads as not found, exactly as a missing one does, so a document
+cannot probe what lies outside.
+
+The check answers for the filesystem as it was when it ran. A link created
+between the check and the read is beyond what a resolver can see, so a root
+whose contents another process can write needs a filesystem that enforces
+the boundary.
+
 ## Design trade-offs
 
 - **Resolvers are pulled out of the parser.** The plugin never assumes a
@@ -168,8 +208,8 @@ the same document, is reuse and remains legal.
   tests.
 - **Recursion uses the live engine.** Re-parsing through `tn.parse` keeps
   grammar and options consistent across the tree, at the cost of sharing one
-  engine instance. The `js` processor instead delegates to Node's module
-  cache.
+  engine instance. The opt-in `js` processor instead delegates to Node's
+  module cache.
 - **Implicit extensions trade explicitness for convenience.** Trying several
   extensions means a reference is slightly ambiguous, but it matches how
   developers already think about imports and keeps documents terse.

@@ -121,23 +121,44 @@ These are why `@a.jsonic b:2`, `b:2 @a.jsonic`, and `{x: @a.jsonic}` all parse.
 - **Merging is in-place and deep by default**, making layered overrides
   natural while keeping the parent map reference stable.
 
+## Limits and confinement
+
+A chain with no cycle in it can still be long, and the plugin parses each
+source inside the parse that referenced it. `MaxDepth`, 64 by default, caps
+the chain: loading a source that would nest deeper fails with
+`multisource_depth`.
+
+Every reference loads its source again, so a source that references another
+twice doubles the work at every level below it, and twenty such levels are a
+million loads. `MaxIncludes`, 10,000 by default, caps the sources one
+top-level parse loads, counting every reference, nested ones included. One
+more fails with `multisource_includes`. Each top-level parse starts the count
+again.
+
+A reference resolves wherever the resolver can reach. Give the file or pkg
+resolver a `Root` and it checks every candidate path against that root first,
+following links, so `@"../../secret"` resolves to nothing and a refused path
+reads as not found, exactly as a missing one does. The check answers for the
+filesystem as it was when it ran: a link created between the check and the
+read is beyond what a resolver can see.
+
+TypeScript has the same three: `maxDepth`, `maxIncludes`, and `root`.
+
 ## Differences from the TypeScript implementation
 
 The TypeScript implementation (`@tabnas/multisource`) is canonical; this Go
 package tracks it but differs in scope and idiom:
 
-- **No `.js` sources (JavaScript processor).** The TS package registers
-  `makeJavaScriptProcessor` for the `js` kind: a `.js` reference is loaded by
-  *executing* the JavaScript module (`require(res.full)`) and taking its
-  exports. Go has no JavaScript runtime, so executing a `.js` source is
-  impossible; the `js` kind and `makeJavaScriptProcessor` have no Go
-  counterpart, and a `@foo.js` reference falls through to the default raw-string
-  processor. Accordingly, the default `ImplicitExt` is
-  `[.jsonic, .jsc, .json]` (no `.js`), versus TS's
-  `[.jsonic, .jsc, .json, .js]`. Note `.jsc` is *jsonic* content and is fully
-  supported (it uses `JsonicProcessor`, as in TS). If you need executable
-  configuration in Go, generate a `.json`/`.jsonic` file or register a custom
-  `Processor` backed by an embedded interpreter.
+- **No JavaScript processor.** The TS package exports
+  `makeJavaScriptProcessor`, which loads a `.js` reference by *executing* the
+  module (`require(res.full)`) and taking its exports. It is opt-in: TS
+  registers it for no kind by default, so in both runtimes a `@foo.js`
+  reference reads as raw text and `.js` is not a default implicit extension.
+  Go has no JavaScript runtime, so the opt-in has no Go counterpart. Note
+  `.jsc` is *jsonic* content and is fully supported (it uses
+  `JsonicProcessor`, as in TS). If you need executable configuration in Go,
+  generate a `.json`/`.jsonic` file or register a custom `Processor` backed by
+  an embedded interpreter.
 - **Processor aliasing.** TS lets a processor entry be a *string* that aliases
   another kind (`{ conf: 'jsonic' }`); Go's `Processor` map values are always
   functions, so register the function directly.

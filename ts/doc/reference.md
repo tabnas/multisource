@@ -18,7 +18,7 @@ these examples install `@tabnas/jsonic`, which multisource does not depend on.
 
 | Specifier | Exports |
 | --- | --- |
-| `@tabnas/multisource` | `MultiSource`, `resolvePathSpec`, `extKind`, `isDriveAbsolute`, `preloadFiles`, `NONE`, `TOP`, `meta`, and all types |
+| `@tabnas/multisource` | `MultiSource`, `resolvePathSpec`, `extKind`, `isDriveAbsolute`, `preloadFiles`, `NONE`, `TOP`, `DEFAULT_MAX_DEPTH`, `DEFAULT_MAX_INCLUDES`, `meta`, and all types |
 | `@tabnas/multisource/resolver/mem` | `makeMemResolver`, `buildPotentials` |
 | `@tabnas/multisource/resolver/file` | `makeFileResolver` |
 | `@tabnas/multisource/resolver/pkg` | `makePkgResolver` |
@@ -54,6 +54,8 @@ type MultiSourceOptions = {
   processor?: { [kind: string]: Processor }
   implictExt?: string[]
   preload?: PreloadOptions
+  maxDepth?: number
+  maxIncludes?: number
 }
 ```
 
@@ -63,8 +65,14 @@ type MultiSourceOptions = {
 | `path` | `string` | (none) | Base path prefixed to relative references. |
 | `markchar` | `string` | `'@'` | Single character that opens a reference. |
 | `processor` | `{ [kind]: Processor }` | see defaults | Per-kind source transformers. |
-| `implictExt` | `string[]` | `['jsonic','jsc','json','js']` | Extensions tried when a reference has none. Normalised to begin with `.`. |
+| `implictExt` | `string[]` | `['jsonic','jsc','json']` | Extensions tried when a reference has none. Normalised to begin with `.`. |
 | `preload` | `PreloadOptions` | (none) | Reserved option for preload configuration (see `preloadFiles`). |
+| `maxDepth` | `number` | `64` | How deep a chain of sources may nest. Loading one deeper raises `multisource_depth`. |
+| `maxIncludes` | `number` | `10000` | How many sources one top-level parse may load, counting every reference, nested ones included. Loading one more raises `multisource_includes`. |
+
+A `maxDepth` or `maxIncludes` that is not a positive number takes the
+default. The package exports the defaults as `DEFAULT_MAX_DEPTH` and
+`DEFAULT_MAX_INCLUDES`.
 
 Note the spelling `implictExt` (this is the actual property name).
 
@@ -77,10 +85,10 @@ MultiSource.defaults = {
     '':       defaultProcessor,   // raw string passthrough
     jsonic:   jsonicProcessor,
     jsc:      jsonicProcessor,
-    json:     jsonProcessor,
-    js:       jsProcessor,
   },
-  implictExt: ['jsonic', 'jsc', 'json', 'js'],
+  implictExt: ['jsonic', 'jsc', 'json'],
+  maxDepth: 64,
+  maxIncludes: 10000,
 }
 ```
 
@@ -110,6 +118,7 @@ type PathFinder = (spec: any) => string
 type FileResolverOptions = {
   pathfinder?: PathFinder
   preload?: { [fullpath: string]: string }
+  root?: string
 }
 
 function makeFileResolver(
@@ -126,8 +135,18 @@ which keeps the rules of `path.win32` on every platform. Argument forms:
 
 - omitted. Read straight from the resolved path.
 - a `PathFinder` function. Rewrite the spec to a path before resolving.
-- a `FileResolverOptions` object. Supply a `pathfinder` and/or a `preload`
-  map. Preloaded content is checked before disk.
+- a `FileResolverOptions` object. Supply a `pathfinder`, a `preload` map,
+  and/or a `root`. Preloaded content is checked before disk.
+
+`root` confines every candidate path to one directory. The resolver follows
+symbolic links in both the candidate and the root, then compares them by
+whole path segment, so neither `../` nor a sibling directory whose name
+starts with the root's name reaches outside it, and a link inside the root
+passes only if its target does. The resolver refuses a link that leads
+nowhere. A path outside the root reads as not found whether or not it
+exists. The same rule applies to a preloaded path. A relative root resolves
+against the working directory. Without a root the resolver reads
+wherever a reference points.
 
 When a reference has no extension, the resolver also tries `node_modules`
 lookups (up to 7 levels up), implicit extensions, and `index` files.
@@ -138,6 +157,7 @@ lookups (up to 7 levels up), implicit extensions, and `index` files.
 import { makePkgResolver } from '@tabnas/multisource/resolver/pkg'
 function makePkgResolver(options: {
   require: Function | string | string[]
+  root?: string
 }): Resolver
 ```
 
@@ -151,6 +171,9 @@ Resolution order: `require.resolve`, then a `node_modules` walk up the tree,
 then the `require.main.paths`, then implicit-extension potentials, then a
 direct filesystem check (which also supports `ctx.meta.fs`).
 
+`options.root` confines every path the resolver reads, by the same rule as
+`root` on the file resolver.
+
 ## Processors
 
 A processor is any function of type `Processor`. It must assign the parsed
@@ -160,7 +183,9 @@ value to `res.val`. Defaults:
 | --- | --- |
 | `''` (NONE) | Returns the raw source string unchanged. |
 | `jsonic`, `jsc` | Re-parses the source through the current engine. |
-| `js` | `require`s the module, unwrapping a `.default` export. |
+
+There is no `js` default: a `.js` source is its raw text unless you register
+`makeJavaScriptProcessor` for the `js` kind.
 
 There is no `json` default: multisource ships no JSON parser, so a `.json`
 source is its raw text until you register a processor for the
@@ -194,8 +219,19 @@ function makeJavaScriptProcessor(opts?: {}): Processor
 ```
 
 Returns a processor that `require`s the resolved module by its full path and
-returns its export (preferring `module.exports.default`). Used for `.js` by
-default.
+returns its export (preferring `module.exports.default`). Loading a module
+runs it, so the default set leaves this processor out. Register it for the
+`js` kind only for sources you trust:
+
+```ts
+new Tabnas().use(jsonic).use(MultiSource, {
+  resolver: makeFileResolver(),
+  processor: { js: makeJavaScriptProcessor() },
+})
+```
+
+`.js` is not an implicit extension, so `@"conf.js"` names such a source but
+`@"conf"` does not find it. Add `'js'` to `implictExt` to search for it.
 
 ### Processor aliasing
 
@@ -343,6 +379,7 @@ type MultiSourceMeta = {
   path?: string
   parents?: string[]
   deps?: DependencyMap
+  loads?: { n: number }  // sources loaded so far, shared with nested parses
 }
 ```
 
@@ -352,6 +389,8 @@ type MultiSourceMeta = {
 | --- | --- | --- |
 | `multisource_not_found` | `source not found: {path}` | The resolver returned `found: false` (no source at any searched path). |
 | `multisource_cycle` | `source includes itself: {path}` | The reference resolves to a source that is already an ancestor of this one (`a → b → a`). The hint shows the loop. Including one source from two different branches is reuse, not a cycle, and is allowed. |
+| `multisource_depth` | `source nesting is too deep: {path}` | Loading the source would nest sources more than `maxDepth` deep. |
+| `multisource_includes` | `too many sources loaded: {path}` | Loading the source would take the parse past `maxIncludes` loads. Every reference counts, so two references to one source count as two loads. |
 
 The error includes the searched paths and the source location, for example `...:1:3` (line:column) or `fileName:line:column` when a `fileName` meta is
 supplied.

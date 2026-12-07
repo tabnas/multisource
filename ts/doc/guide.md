@@ -22,7 +22,7 @@ const j = new Tabnas().use(jsonic).use(MultiSource, {
 })
 
 j.parse('@"app.jsonic"')         // reads /path/to/configs/app.jsonic
-j.parse('@"app"')                // tries app.jsonic, app.jsc, app.json, app.js
+j.parse('@"app"')                // tries app.jsonic, app.jsc, app.json
 ```
 
 Quote the reference (`@"app.jsonic"`) when the path contains a dot or slash,
@@ -260,3 +260,81 @@ j.parse('@"some-pkg/config.jsonic"')
 
 Pass `require: ['/some/path']` or `require: '/some/path'` to constrain the
 search to specific `node_modules` roots.
+
+## Confine references to one directory
+
+A document chooses what its references name. When the document comes from
+outside your system, give the file or pkg resolver a `root`, and the resolver
+reads nothing outside that directory:
+
+```js ignore
+import { Tabnas } from '@tabnas/parser'
+import { jsonic } from '@tabnas/jsonic'
+import { MultiSource } from '@tabnas/multisource'
+import { makeFileResolver } from '@tabnas/multisource/resolver/file'
+
+const j = new Tabnas().use(jsonic).use(MultiSource, {
+  resolver: makeFileResolver({ root: '/srv/app/config' }),
+  path: '/srv/app/config',
+})
+
+j.parse('@"app.jsonic"')          // reads /srv/app/config/app.jsonic
+j.parse('@"../secrets.jsonic"')   // throws multisource_not_found
+```
+
+The resolver follows symbolic links before the comparison, so it refuses a
+link inside the root that points outside it too. A refused path reads as not
+found, exactly as a missing one does. `makePkgResolver({ require, root })`
+takes the same option.
+
+## Limit how much a document can load
+
+Two options bound the work one parse does. `maxDepth`, 64 by default, caps
+how deep sources may nest, and `maxIncludes`, 10,000 by default, caps how
+many sources one top-level parse loads, counting every reference:
+
+```js
+import { Tabnas } from '@tabnas/parser'
+import { jsonic } from '@tabnas/jsonic'
+import { MultiSource } from '@tabnas/multisource'
+import { makeMemResolver } from '@tabnas/multisource/resolver/mem'
+
+const j = new Tabnas().use(jsonic).use(MultiSource, {
+  resolver: makeMemResolver({
+    'a.jsonic': 'x:@"b.jsonic",y:@"b.jsonic"',
+    'b.jsonic': 'z:1',
+  }),
+  maxIncludes: 3,
+})
+
+j.parse('@"a.jsonic"')   // => { x: { z: 1 }, y: { z: 1 } }
+```
+
+That parse loads three sources: `a.jsonic`, and `b.jsonic` twice. With
+`maxIncludes: 2` it throws `multisource_includes`. Raise either limit when a
+document genuinely needs more; lower them for documents you do not trust.
+
+## Run JavaScript modules as sources
+
+A `.js` source is its raw text by default, because loading a module runs it.
+To take a module's exports as the value instead, register the JavaScript
+processor for the `js` kind, and only for sources you trust:
+
+```js ignore
+import { Tabnas } from '@tabnas/parser'
+import { jsonic } from '@tabnas/jsonic'
+import { MultiSource } from '@tabnas/multisource'
+import { makeFileResolver } from '@tabnas/multisource/resolver/file'
+import { makeJavaScriptProcessor } from '@tabnas/multisource/processor/js'
+
+const j = new Tabnas().use(jsonic).use(MultiSource, {
+  resolver: makeFileResolver(),
+  processor: { js: makeJavaScriptProcessor() },
+  implictExt: ['jsonic', 'jsc', 'json', 'js'],
+})
+
+j.parse('@"settings.js"', { multisource: { path: __dirname } })
+```
+
+The `implictExt` line is optional: it lets `@"settings"`, with no extension,
+find `settings.js` as well.

@@ -28,3 +28,4 @@ z:@"a.d/foo"	{"z":{"x":1}}	{"mem":{"a.d/foo.jsonic":"x:1"}}
 c:@"a.d/foo.txt"	{"c":"RAW"}	{"mem":{"a.d/foo.txt":"RAW"}}
 @"b/a.jsonic"	{"q":{"z":9}}	{"mem":{"b/a.jsonic":"q:@\"c.jsonic\"","b/c.jsonic":"z:9"}}
 @"b/a.jsonic"	{"q":{"z":9}}	{"mem":{"b/a.jsonic":"q:@\"sub/c.jsonic\"","b/sub/c.jsonic":"z:9"}}
+@j	ERROR:multisource_not_found	{"mem":{"j.js":"j:1"}}
