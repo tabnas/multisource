@@ -299,15 +299,9 @@ A crate's dependencies are not passed on to its dependents, so
 the extern prelude, and the preceding examples that name them would not
 resolve without these entries.
 
-In this repository the engine and the directive plugin are taken by path
-from sibling checkouts instead, so clone `https://github.com/tabnas/parser`
-and `https://github.com/tabnas/directive` next to it. The test suite takes
-jsonic as a dev-dependency, which in turn needs
-`https://github.com/tabnas/json` beside it, and additionally needs
-`https://github.com/tabnas/support`, `https://github.com/tabnas/path` and
-`https://github.com/tabnas/debug` beside the repository. The release
-workflow swaps the engine's and the directive plugin's paths for crates.io
-versions when it publishes this crate.
+This repository takes the engine and the directive plugin from crates.io
+too, at the versions its `Cargo.lock` records, and its test suite takes
+every crate it uses the same way.
 
 ## Differences from the canonical TypeScript
 
@@ -337,8 +331,8 @@ has no way to say what JavaScript says. The list is in
 ## Build and test
 
 The engine and the directive plugin, and for the tests the jsonic
-grammar and the fixture runner, are path dependencies on sibling
-checkouts, so there is nothing to fetch:
+grammar and the fixture runner, come from crates.io, so cargo fetches
+them and nothing else needs to be checked out:
 
 ```bash
 cargo test --all-targets && cargo test --doc
@@ -346,7 +340,8 @@ cargo clippy --all-targets --all-features -- -D warnings
 ```
 
 Or, from the repository root, `make test-rs`. For what CI would say,
-including formatting and the lockfile check, run `ci/rust/run.sh`.
+including formatting and `--locked` on every command, run
+`ci/rust/run.sh`.
 
 The suite runs every shared `../test/spec/*.tsv` fixture, the same files
 the TypeScript and Go suites run. Beside them are the in-language tests
