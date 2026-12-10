@@ -26,12 +26,16 @@ contract. This file covers only what is specific to this crate.
 | `README.md` | the crate front page, prose-gated; its `rust` fences are doctests of this crate |
 
 Crate `tabnas-multisource`, library `tabnas_multisource`. The engine
-(`tabnas`) and the directive plugin (`tabnas-directive`) are the run
-time **path dependencies on sibling checkouts**. The dev-only ones are
-sibling checkouts too: `tabnas-jsonic` (which brings `tabnas-json`),
-`tabnas-support`, `tabnas-path` and `tabnas-debug`. All of them are on
-crates.io, but the committed manifest names them by path alone, so
-there is no registry version to fall back on.
+(`tabnas`, package `tabnas-parser`) and the directive plugin
+(`tabnas-directive`) are the run time dependencies, and the dev-only ones
+are `tabnas-jsonic` (which brings `tabnas-json`), `tabnas-support`,
+`tabnas-path` and `tabnas-debug`. All of them come from **crates.io**, at
+the versions `Cargo.toml` names and `Cargo.lock` records. No checkout
+beside this repository is read: the crate is built and tested against
+what a consumer gets, as the core principles of
+[`../AGENTS.md`](../AGENTS.md) require. `../ci/rust/run.sh` runs every
+cargo command `--locked`, so moving a crate to a newer release is a
+commit of `Cargo.toml` and `Cargo.lock` together.
 
 The crate has no host grammar and no JSON reader at run time, by the
 maintainer's instruction of 2026-10-05. A caller builds the host parser

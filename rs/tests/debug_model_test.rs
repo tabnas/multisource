@@ -2,9 +2,9 @@
 // tabnas-debug plugin, asserting the structured grammar model. Ports
 // ts/test/debug-model.test.ts.
 //
-// The Rust port takes tabnas-debug as a dev-dependency on a sibling
-// checkout rather than loading it dynamically, so this test never skips:
-// a skip that nothing notices is how a composition stops being checked.
+// The Rust port takes tabnas-debug as a dev-dependency from crates.io
+// rather than loading it dynamically, so this test never skips: a skip
+// that nothing notices is how a composition stops being checked.
 
 use tabnas_debug::{model, DebugOptions};
 use tabnas_multisource::{multisource, MapResolver, MultiSourceOptions};
